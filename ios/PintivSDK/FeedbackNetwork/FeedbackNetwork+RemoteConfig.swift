@@ -1,0 +1,539 @@
+import Foundation
+
+/// The sign-in methods `GET /v1/sdk/config` can offer.
+package enum SignInMethod: String, Sendable, Equatable, CaseIterable {
+    case email
+    case google
+    case apple
+}
+
+/// `GET /v1/sdk/config`'s answer: what the SDK needs before it shows feedback.
+package struct RemoteConfig: Sendable, Equatable {
+    /// The remote off switch: when false, feedback doesn't open and nothing is sent.
+    package var enabled: Bool
+    /// `branding`'s theme and accent colors; pintiv's own when absent.
+    package var branding: BrandingConfig = .none
+    /// `branding.accentColor` (the light theme's), `#RRGGBB`; nil for pintiv's.
+    package var accentColor: String? {
+        get { branding.accentColor }
+        set { branding.accentColor = newValue.flatMap(BrandingConfig.validColor) }
+    }
+    package var logoURL: URL?
+    /// Screens where the SDK must not capture (adds to the app's own exclusions).
+    package var excludedScreenIds: Set<String>
+    package var maxUploadBytes: Int
+    package var allowedTypes: [String]
+    /// The sign-in methods to offer, in the server's order (for the sign-in sheet).
+    package var signInMethods: [SignInMethod]
+    /// The scheme of the project's sign-in return URL (`signIn.callbackScheme`, lowercase, without
+    /// `://`), for Google and Apple to come back to. Nil when the project has no return URL.
+    package var callbackScheme: String?
+    package var cacheSeconds: Int
+    /// What `open()` does first (`entry`): capture at once, or the chooser. For servers without
+    /// `buttons` (and when `buttons` isn't valid).
+    package var entry: EntryConfig
+    /// `buttons`: what each Send feedback button does; nil when absent or not valid (an older
+    /// server): then `entry` decides.
+    package var buttons: ButtonsConfig?
+    /// How feedback mode draws the screenshot (`display`); nil when the server sends none.
+    package var display: DisplayConfig?
+    /// `features.pins`: who sees pins in pin mode (`off` without the key: 0.2.0's pin mode).
+    package var pins: PinsFeature = .off
+    /// `statuses`: the project's shown statuses, in order (for the thread's chip and the filters).
+    package var statuses: [PinStatus] = []
+    /// `features.drawing`, `similar`, `myFeedback`, `screenshotPrompt` and `shake` (each `off`
+    /// without its key).
+    package var features: FeatureLevels = .allOff
+    /// `branding.poweredBy`: whether the "Powered by pintiv" footer shows (true when absent).
+    package var poweredBy: Bool = true
+    /// `tour`: the intro tour's switches (its defaults when absent or malformed).
+    package var tour: TourConfig = .default
+    /// `sandboxSamples`: show the sandbox samples in pin mode (a sandbox key,
+    /// feedback on, and no test report yet). False when absent or not a boolean.
+    package var sandboxSamples: Bool = false
+    /// `appName`: the app's display name, as the team named it (the samples'
+    /// reply is signed "{appName} team"). Nil when absent, empty after trimming, or over
+    /// `maxAppNameLength` characters.
+    package var appName: String?
+    /// `updates` (`SdkAppUpdates`): the person the app identified is covered for update emails by
+    /// the app's identity (`via` `app`, to their email). Only in an answer to a request that
+    /// carried their identity token, and only for that person: memory only, never logged, never
+    /// kept for the next launch.
+    package var appUpdates: AppUpdates?
+    /// `screenshotHiding` (App settings › Privacy › Hide in screenshots): `standard`,
+    /// `secure_fields_only` or `none`; `standard` when absent or unknown (`ScreenshotHidingValue`).
+    package var screenshotHiding: String = ScreenshotHidingValue.standard
+    /// `reviewBuild` (App Review): whether this build saves its screens.
+    /// `.off` when absent or malformed.
+    package var buildReview: BuildReviewConfig = .off
+    /// `stuckSignals`: whether the SDK counts and sends "Where people get
+    /// stuck". False when absent or not a boolean: an answer without it turns counting off.
+    package var stuckSignals: Bool = false
+
+    package static let defaultMaxUploadBytes = 5_242_880
+    static let maxExcludedScreens = 500
+    static let maxScreenIdLength = 200
+    /// `appName`'s longest value (the spec's `maxLength`).
+    package static let maxAppNameLength = 200
+
+    package init(enabled: Bool = true, accentColor: String? = nil, logoURL: URL? = nil,
+                 excludedScreenIds: Set<String> = [], maxUploadBytes: Int = RemoteConfig.defaultMaxUploadBytes,
+                 allowedTypes: [String] = ["image/jpeg", "image/png"], signInMethods: [SignInMethod] = [],
+                 callbackScheme: String? = nil, cacheSeconds: Int = 600, entry: EntryConfig = .capture,
+                 display: DisplayConfig? = nil) {
+        self.enabled = enabled
+        self.branding = BrandingConfig(accentColor: accentColor)
+        self.logoURL = logoURL
+        self.excludedScreenIds = excludedScreenIds
+        self.maxUploadBytes = maxUploadBytes
+        self.allowedTypes = allowedTypes
+        self.signInMethods = signInMethods
+        self.callbackScheme = callbackScheme
+        self.cacheSeconds = cacheSeconds
+        self.entry = entry
+        self.display = display
+    }
+
+    /// Reads the response leniently: a missing or malformed field falls back to its default (an
+    /// unknown sign-in method is skipped), except `enabled`, which must be there.
+    package init?(json data: Data) {
+        guard data.count <= HTTPTransport.maxResponseBytes,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let enabled = object["enabled"] as? Bool else { return nil }
+        self.init(enabled: enabled)
+        branding = BrandingConfig.parse(object["branding"])
+        if let branding = object["branding"] as? [String: Any] {
+            if let logo = branding["logoUrl"] as? String, logo.count <= 2048, logo.hasPrefix("https://") {
+                logoURL = URL(string: logo)
+            }
+        }
+        if let screens = object["excludedScreenIds"] as? [Any] {
+            let names = screens.compactMap { $0 as? String }
+                .filter { !$0.isEmpty && $0.count <= RemoteConfig.maxScreenIdLength }
+            excludedScreenIds = Set(names.prefix(RemoteConfig.maxExcludedScreens))
+        }
+        if let upload = object["upload"] as? [String: Any] {
+            if let maxBytes = upload["maxBytes"] as? Int, maxBytes > 0 { maxUploadBytes = maxBytes }
+            if let types = upload["allowedTypes"] as? [String] {
+                let known = types.filter { $0 == "image/jpeg" || $0 == "image/png" }
+                if !known.isEmpty { allowedTypes = known }
+            }
+        }
+        if let signIn = object["signIn"] as? [String: Any] {
+            if let methods = signIn["methods"] as? [Any] {
+                var seen: [SignInMethod] = []
+                for case let name as String in methods {
+                    if let method = SignInMethod(rawValue: name), !seen.contains(method) { seen.append(method) }
+                }
+                signInMethods = seen
+            }
+            callbackScheme = (signIn["callbackScheme"] as? String).flatMap(RemoteConfig.validScheme)
+        }
+        if let seconds = object["cacheSeconds"] as? Int { cacheSeconds = min(86_400, max(0, seconds)) }
+        entry = EntryConfig.parse(object["entry"])
+        buttons = ButtonsConfig.parse(object["buttons"])
+        display = DisplayConfig.parse(object["display"])
+        pins = PinsFeature.parse(object["features"])
+        statuses = PinStatus.parseList(object["statuses"])
+        sandboxSamples = PinsJSON.bool(object["sandboxSamples"]) ?? false
+        appName = RemoteConfig.validAppName(object["appName"])
+        features = FeatureLevels.parse(object["features"])
+        poweredBy = PoweredByFlag.parse(object["branding"])
+        tour = TourConfig.parse(object["tour"])
+        appUpdates = AppUpdates.parse(object["updates"])
+        screenshotHiding = ScreenshotHidingValue.parse(object["screenshotHiding"])
+        buildReview = BuildReviewConfig.parse(object["reviewBuild"])
+        stuckSignals = PinsJSON.bool(object["stuckSignals"]) ?? false
+    }
+
+    /// `appName` trimmed, when it is a string of 1 to `maxAppNameLength` characters with no
+    /// control characters; nil otherwise.
+    package static func validAppName(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxAppNameLength,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return trimmed
+    }
+
+    /// The scheme when it is one the spec allows (`^[a-z][a-z0-9+.-]{1,62}$`, compared
+    /// case-insensitively and kept lowercase); nil for anything else.
+    package static func validScheme(_ value: String) -> String? {
+        let scheme = value.lowercased()
+        guard scheme.unicodeScalars.count <= 63,
+              scheme.range(of: "^[a-z][a-z0-9+.-]{1,62}$", options: .regularExpression) != nil else { return nil }
+        return scheme
+    }
+}
+
+/// The API's `ScreenshotHiding` values (`GET /v1/sdk/config`'s `screenshotHiding`, and
+/// `meta.screenshotHiding` on a submission). FeedbackUI turns them into capture's
+/// `ScreenshotHiding` level.
+package enum ScreenshotHidingValue {
+    package static let standard = "standard"
+    package static let secureFieldsOnly = "secure_fields_only"
+    package static let none = "none"
+    package static let all = [standard, secureFieldsOnly, none]
+
+    /// The value as sent, when it is one of `all`; `standard` for anything else (missing, `null`,
+    /// another type, an unknown or differently cased string).
+    package static func parse(_ value: Any?) -> String {
+        guard let text = value as? String, all.contains(text) else { return standard }
+        return text
+    }
+}
+
+/// `GET /v1/sdk/config`'s `updates` (`SdkAppUpdates`): update emails go to the email of the
+/// person the app identified, with no pintiv sign-in. Held with the identity token the answer was
+/// for, so it is never shown to anyone else (`PintivNetwork.appUpdates`).
+package struct AppUpdates: Sendable, Equatable {
+    /// Where update emails go: the identity token's own `email` claim, as the server read it.
+    package var email: String
+    /// The identity token the request carried (set by `ConfigStore` when the answer comes in).
+    package var identityToken: String?
+
+    package static let minEmailScalars = 3
+    package static let maxEmailScalars = 320
+
+    package init(email: String, identityToken: String? = nil) {
+        self.email = email
+        self.identityToken = identityToken
+    }
+
+    /// `{"via": "app", "email": …}`; nil for anything else (another `via`, an email that isn't
+    /// 3 to 320 code points with an `@`, or one with spaces or control characters).
+    package static func parse(_ value: Any?) -> AppUpdates? {
+        guard let object = value as? [String: Any], object["via"] as? String == "app",
+              let email = object["email"] as? String,
+              (minEmailScalars...maxEmailScalars).contains(email.unicodeScalars.count), email.contains("@"),
+              !email.unicodeScalars.contains(where: {
+                  CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+              }) else { return nil }
+        return AppUpdates(email: email)
+    }
+
+    /// Whether it may be shown while the app's identity token is `current`: the answer was for
+    /// the same person (the same `sub`; a refreshed token for them is the same person).
+    package func belongs(to current: String?) -> Bool {
+        guard let current, let identityToken else { return false }
+        return !IdentityStore.personChanged(from: identityToken, to: current)
+    }
+}
+
+/// What `Pintiv.open()` should do, from the config.
+package enum OpenDecision: Sendable, Equatable {
+    /// Open, with these screens excluded by the server (on top of the app's own), going first
+    /// where `entry` says (capture at once unless the server asks for the chooser).
+    /// `display` is the config's, nil without one. `buttons`: what each Send feedback button does
+    /// (nil without it: `entry` decides).
+    case open(excludedScreenIds: Set<String>, entry: EntryConfig = .capture, display: DisplayConfig? = nil,
+              buttons: ButtonsConfig? = nil)
+    /// The remote off switch is on: open nothing, say nothing.
+    case disabled
+}
+
+/// `GET /v1/sdk/config`, fetched on the first `open()` (never at launch) and kept in memory.
+/// Every open asks for it again (`refresh`), so a change made in the dashboard shows the next
+/// time feedback opens; so does the app coming back to the foreground with a copy older than
+/// `PintivNetwork.foregroundRefreshAge`. A failed fetch (a network error, a timeout, a `429` or
+/// any other status) keeps using the last copy; with no copy at all, feedback opens with the
+/// app's own settings. One fetch at a time: concurrent asks share it.
+///
+/// The requests are bounded (as the web SDK's): none within `minFetchGap` of the last (or the
+/// config's `cacheSeconds`, when that's shorter), at most `maxFetchesPerHour` in any hour, and
+/// each dropped after `requestTimeout`. An ask past the bounds uses the copy it has. With no copy
+/// for the scope yet, the SDK always asks (its open waits for it).
+///
+/// Kept per scope (`APIBase.scope(projectKey:)`: the project key for production, the host and
+/// key for any other API), so a config fetched from one host is never used with another.
+package final class ConfigStore: @unchecked Sendable {
+    /// The longest a copy counts as fresh for `load` (which only the first open and the tour's
+    /// fetch call: every other open asks again whatever its age).
+    package static let maxAge: TimeInterval = 600
+    /// No request within this long of the last one (or `cacheSeconds`, when shorter).
+    package static let minFetchGap: TimeInterval = 5
+    /// At most this many requests in any hour: half the API's per-install limit (120 an hour).
+    package static let maxFetchesPerHour = 60
+    /// A request that hasn't answered by then is dropped (and cancelled), so a stalled one can't
+    /// hold up later asks.
+    package static let requestTimeout: TimeInterval = 10
+
+    private struct Entry {
+        var config: RemoteConfig
+        var fetchedAt: Date
+        var scope: String
+    }
+
+    private let lock = NSLock()
+    private var entry: Entry?
+    private var inFlight: (key: String, id: UUID, task: Task<RemoteConfig?, Never>)?
+    /// The fetch running when the person's updates were forgotten: its answer comes in without them.
+    private var forgetsAppUpdatesOfRunning: UUID?
+    /// When the requests went out, the last hour's (at most `maxFetchesPerHour`), oldest first.
+    private var fetchTimes: [Date] = []
+    private let clock: PintivClock
+    /// Waits out `requestTimeout`: real time (not `clock`, whose fakes return at once). A seam for tests.
+    private let timeoutWait: @Sendable (TimeInterval) async throws -> Void
+
+    /// Called with each fetched config that replaced the copy, and its scope, off the main thread
+    /// (`PintivNetwork` keeps its Branding for the next launch).
+    private let onFetched: (@Sendable (RemoteConfig, String) -> Void)?
+
+    package init(clock: PintivClock,
+                 timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+                     try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                 },
+                 onFetched: (@Sendable (RemoteConfig, String) -> Void)? = nil) {
+        self.clock = clock
+        self.timeoutWait = timeoutWait
+        self.onFetched = onFetched
+    }
+
+    private func lifetime(of config: RemoteConfig) -> TimeInterval {
+        min(ConfigStore.maxAge, TimeInterval(config.cacheSeconds))
+    }
+
+    /// The cached config for this scope, if any, and whether it is still fresh.
+    package func cached(scope: String) -> (config: RemoteConfig, isFresh: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry, entry.scope == scope else { return nil }
+        let age = clock.now().timeIntervalSince(entry.fetchedAt)
+        return (entry.config, age >= 0 && age < lifetime(of: entry.config))
+    }
+
+    /// The last config for this scope, fresh or not.
+    package func current(scope: String) -> RemoteConfig? {
+        cached(scope: scope)?.config
+    }
+
+    /// How long ago this scope's config was fetched (nil without one).
+    package func age(scope: String) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry, entry.scope == scope else { return nil }
+        return clock.now().timeIntervalSince(entry.fetchedAt)
+    }
+
+    /// The config for the credentials' scope: the fresh cached copy, or the API's (a request
+    /// within the bounds, or the one already running). Falls back to the last copy when the fetch
+    /// fails or the bounds refuse it; nil when there is none. (The first open and the tour's
+    /// fetch: an open with a copy asks again through `refresh`.)
+    ///
+    /// `placement`: the named button the open came from, sent on the request this makes (not on
+    /// one it shares, nor when it makes none).
+    package func load(credentials: RequestCredentials, transport: HTTPTransporting,
+                      placement: ConfigPlacement? = nil) async -> RemoteConfig? {
+        let scope = credentials.scope
+        if let cached = cached(scope: scope), cached.isFresh { return cached.config }
+        guard let task = refresh(credentials: credentials, transport: transport, placement: placement) else {
+            return current(scope: scope)
+        }
+        let fetched = await task.value
+        return fetched ?? current(scope: scope)
+    }
+
+    /// Whether `refresh` would ask the API now for this scope: a request already running for it
+    /// (which `refresh` shares, unless `joinRunning` is false), no copy yet, or a new one within
+    /// the bounds.
+    package func wouldRefresh(scope: String, joinRunning: Bool = true) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let inFlight, inFlight.key == scope { return joinRunning }
+        return mayStartLocked(scope: scope, now: clock.now())
+    }
+
+    /// Asks the API for the scope's config again: the request already running for the scope, or
+    /// a new one when the bounds allow it (always, with no copy for the scope yet). Nil when the
+    /// bounds refuse (or a request is running and `joinRunning` is false): the copy in use stays.
+    /// The answer, when it's a config, replaces the copy. `placement`: the named button the open
+    /// came from (`X-Pintiv-Placement`), on a new request only: a shared one is sent already.
+    package func refresh(credentials: RequestCredentials, transport: HTTPTransporting,
+                         joinRunning: Bool = true, placement: ConfigPlacement? = nil) -> Task<RemoteConfig?, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = credentials.scope
+        if let inFlight, inFlight.key == key { return joinRunning ? inFlight.task : nil }
+        let now = clock.now()
+        guard mayStartLocked(scope: key, now: now) else {
+            PintivNetLog.debug("config request skipped: within the bounds")
+            return nil
+        }
+        fetchTimes.append(now)
+        if fetchTimes.count > ConfigStore.maxFetchesPerHour {
+            fetchTimes.removeFirst(fetchTimes.count - ConfigStore.maxFetchesPerHour)
+        }
+        let id = UUID()
+        let request = APIRequests.config(credentials, placement: placement)
+        let timeoutWait = timeoutWait
+        let task = Task.detached(priority: .userInitiated) { [weak self] () -> RemoteConfig? in
+            let result = await ConfigStore.send(request, transport: transport, timeoutWait: timeoutWait)
+            guard let self else { return nil }
+            var config: RemoteConfig?
+            if case .success(let response) = result, response.status == 200 {
+                config = RemoteConfig(json: response.body)
+                // The person's updates are theirs alone: tied to the token the request carried
+                // (none without one).
+                if let token = credentials.identityToken {
+                    config?.appUpdates?.identityToken = token
+                } else {
+                    config?.appUpdates = nil
+                }
+            }
+            guard self.finish(key: key, id: id, config: config) else { return nil }
+            if let config { self.onFetched?(config, key) }
+            return config
+        }
+        inFlight = (key, id, task)
+        return task
+    }
+
+    /// Whether a new request may start now (the lock held). Trims the request times first.
+    private func mayStartLocked(scope: String, now: Date) -> Bool {
+        // The last hour's, and none from the future (a clock set back).
+        fetchTimes.removeAll { now.timeIntervalSince($0) >= 3600 || $0 > now }
+        guard let entry, entry.scope == scope else { return true }
+        let gap = min(ConfigStore.minFetchGap, TimeInterval(max(0, entry.config.cacheSeconds)))
+        if let last = fetchTimes.last, now.timeIntervalSince(last) < gap { return false }
+        return fetchTimes.count < ConfigStore.maxFetchesPerHour
+    }
+
+    /// The request, or `.network` once `requestTimeout` has passed (the request is cancelled then).
+    private static func send(_ request: APIRequest, transport: HTTPTransporting,
+                             timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void)
+        async -> Result<HTTPResponse, TransportFailure> {
+        let sending = Task { await transport.send(request) }
+        let result: Result<HTTPResponse, TransportFailure> = await withCheckedContinuation { continuation in
+            let once = ResumeOnce<Result<HTTPResponse, TransportFailure>>(continuation)
+            let timer = Task {
+                do {
+                    try await timeoutWait(ConfigStore.requestTimeout)
+                } catch {
+                    return
+                }
+                once.resume(.failure(.network))
+            }
+            Task {
+                let answer = await sending.value
+                timer.cancel()
+                once.resume(answer)
+            }
+        }
+        // Timed out: the request is cancelled (an answer already in has no effect).
+        sending.cancel()
+        if case .failure(.network) = result { PintivNetLog.debug("config request failed or timed out") }
+        return result
+    }
+
+    /// Stores the fetched config, unless the fetch was cleared meanwhile (a host switch): then
+    /// its answer is dropped and this returns false.
+    private func finish(key: String, id: UUID, config: RemoteConfig?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard inFlight?.id == id else { return false }
+        inFlight = nil
+        var config = config
+        if forgetsAppUpdatesOfRunning == id {
+            config?.appUpdates = nil
+            forgetsAppUpdatesOfRunning = nil
+        }
+        if let config { entry = Entry(config: config, fetchedAt: clock.now(), scope: key) }
+        PintivNetLog.debug(config == nil ? "config fetch failed" : "config fetched")
+        return true
+    }
+
+    /// The server refused a submission with `403 feedback_disabled`: the off switch is on now,
+    /// whatever the cached copy said, until the next fetch.
+    package func markDisabled(scope: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        // A refusal from another API (a send that finished after a host switch) never replaces the
+        // config cached for the current one.
+        if let entry, entry.scope != scope { return }
+        var config = entry?.scope == scope ? entry?.config ?? RemoteConfig() : RemoteConfig()
+        config.enabled = false
+        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope)
+    }
+
+    /// Keeps `config` as if it had just been fetched (for tests).
+    package func seedForTests(_ config: RemoteConfig, scope: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope)
+    }
+
+    /// Forgets the person's updates in the config kept (`Pintiv.reset()`, or the app identified
+    /// someone else), and in the answer of a fetch still running.
+    package func forgetAppUpdates() {
+        lock.lock()
+        defer { lock.unlock() }
+        entry?.config.appUpdates = nil
+        forgetsAppUpdatesOfRunning = inFlight?.id
+    }
+
+    /// Forgets the request times (for tests).
+    package func resetBoundsForTests() {
+        lock.lock()
+        defer { lock.unlock() }
+        fetchTimes = []
+    }
+
+    /// Forgets the cached config and drops the answer of any fetch still running (a host switch,
+    /// and tests). The request times stay: the bounds hold across a host switch.
+    package func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entry = nil
+        inFlight = nil
+    }
+}
+
+/// Debug-only logging for the network layer: routes, statuses and counts, never a key, token,
+/// email, comment or image. Compiled out of Release.
+package enum PintivNetLog {
+    package static func debug(_ message: @autoclosure () -> String) {
+        #if DEBUG
+        NSLog("[pintiv] %@", message())
+        #endif
+    }
+}
+
+/// The config's `tour` (`SdkTour` in the API's contract): which of the SDK's intro tour
+/// tips may show. Read leniently: a missing or malformed field takes its default.
+package struct TourConfig: Sendable, Equatable {
+    /// The tips on where to tap, adjusting before sending, and after the first send. True when absent.
+    package var tips: Bool
+    /// The tips on where to find feedback in the app. True when absent.
+    package var whereToFind: Bool
+    /// The tip's words for where the app's Send feedback is ("Settings › Help"): nil when absent,
+    /// empty or blank. At most `maxTextLength` characters are kept.
+    package var whereToFindText: String?
+
+    package static let `default` = TourConfig()
+    /// The longest `whereToFindText` kept (Unicode characters).
+    package static let maxTextLength = 120
+
+    package init(tips: Bool = true, whereToFind: Bool = true, whereToFindText: String? = nil) {
+        self.tips = tips
+        self.whereToFind = whereToFind
+        self.whereToFindText = TourConfig.cleanText(whereToFindText)
+    }
+
+    /// `tour`: each key on its own; anything that isn't an object is the default.
+    package static func parse(_ value: Any?) -> TourConfig {
+        guard let object = value as? [String: Any] else { return .default }
+        return TourConfig(tips: PinsJSON.bool(object["tips"]) ?? true,
+                          whereToFind: PinsJSON.bool(object["whereToFind"]) ?? true,
+                          whereToFindText: object["whereToFindText"] as? String)
+    }
+
+    /// The text trimmed, without control characters, cut to `maxTextLength`; nil when nothing is left.
+    package static func cleanText(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let kept = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        })).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kept.isEmpty else { return nil }
+        return String(kept.prefix(maxTextLength))
+    }
+}

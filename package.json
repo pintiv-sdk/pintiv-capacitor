@@ -1,0 +1,75 @@
+{
+  "name": "@pintiv/capacitor",
+  "version": "0.1.0",
+  "description": "pintiv's Capacitor SDK: visual feedback for Ionic and Capacitor apps, over pintiv's iOS SDK.",
+  "license": "Apache-2.0",
+  "author": "pintiv <support@pintiv.com>",
+  "homepage": "https://pintiv.com/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pintiv-sdk/pintiv-capacitor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pintiv-sdk/pintiv-capacitor/issues",
+    "email": "support@pintiv.com"
+  },
+  "keywords": [
+    "capacitor",
+    "capacitor-plugin",
+    "ionic",
+    "feedback",
+    "visual-feedback",
+    "bug-report",
+    "screenshot",
+    "pintiv"
+  ],
+  "type": "module",
+  "main": "./dist/esm/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/esm",
+    "dist/types",
+    "ios/Sources",
+    "ios/PintivSDK",
+    "Package.swift",
+    "PintivCapacitor.podspec",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "!**/.*"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "peerDependencies": {
+    "@capacitor/core": ">=7.0.0 <10.0.0"
+  },
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "node build.ts"
+  },
+  "devDependencies": {
+    "@capacitor/core": "7.6.11",
+    "typescript": "6.0.3",
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2"
+  }
+}

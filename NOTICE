@@ -1,0 +1,14 @@
+pintiv Capacitor SDK
+Copyright 2026 pintiv
+
+This product includes software developed by pintiv, licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+It has no runtime dependency of its own beyond Capacitor (`@capacitor/core`, MIT), which the app
+provides. In an app it works with pintiv's iOS SDK (https://github.com/pintiv-sdk/pintiv-ios),
+licensed under the Apache License, Version 2.0, with its own NOTICE file. ios/PintivSDK holds
+that SDK's sources, for CocoaPods projects to build: the release Package.swift names (its version is in
+ios/PintivSDK/VERSION; pintiv's release checks they're the same, file for file).
+
+Parts of src/selectors.ts and src/anchor.ts come from pintiv's web SDK (`@pintiv/web`), also
+licensed under the Apache License, Version 2.0.
