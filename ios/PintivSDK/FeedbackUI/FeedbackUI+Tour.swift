@@ -294,6 +294,17 @@ final class TourUserDefaultsStore: TourStoring {
     }
 }
 
+/// Wrapper SDKs only (SPI, not public API): a tour anchor standing in for a box the wrapper draws
+/// itself (Flutter's `PintivTourAnchor`, a view over the widget's box), measured again before each
+/// look at its frame, so the tip follows it while the screen scrolls. Main thread.
+@_spi(PintivWrapper)
+@MainActor
+public protocol PintivTourAnchorRefreshing: AnyObject {
+    /// Moves the view to where its box is now, then calls `done` (on the main thread). The tour waits
+    /// for `done` at most `TourCoordinator.anchorRefreshWait`, then looks at the frame as it is.
+    func pintivRefreshTourAnchor(done: @escaping @MainActor () -> Void)
+}
+
 /// Shows the where-to-find tips over the app. The live one is a pass-through window; tests give a
 /// fake.
 @MainActor
@@ -310,7 +321,14 @@ protocol TourPresenting: AnyObject {
               onTouchedOutside: @escaping @MainActor () -> Void) -> Bool
     /// Moves the anchored tip's spotlight (and its tip) to the anchor's frame now.
     func retarget(_ spotlight: TourSpotlight)
+    /// A fresh config's Branding while a tip shows: the tip takes it (crossfaded when `animated`).
+    func restyle(theme: PintivTheme, animated: Bool)
     func hide()
+}
+
+extension TourPresenting {
+    /// Fakes: nothing shows.
+    func restyle(theme: PintivTheme, animated: Bool) {}
 }
 
 /// The tour: counts visits, keeps the state, and decides when each tip shows. Main thread only.
@@ -342,6 +360,10 @@ final class TourCoordinator {
         return session.isOpen || session.isWaitingForConfig || EntryCoordinator.shared.isActive
             || FeedbackTriggers.shared.isShowingBanner
     }
+    /// `Pintiv.holdsPrompts`: the where-to-find tips wait (one on show stays).
+    var isHeld: @MainActor () -> Bool = { PintivStore.shared.read(\.holdsPrompts) }
+    /// The app shows something over its screen, or the person types in it: the tip waits.
+    var isAppBusy: @MainActor () -> Bool = { FixAskCoordinator.appBusy() }
     /// Whether the app is active (in the foreground, taking touches).
     var isAppActive: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
     /// Schedules a check (`TourRules.textDelay` for the unanchored tip; every second while a tip
@@ -702,6 +724,14 @@ final class TourCoordinator {
         cancelCheck()
     }
 
+    /// The app turned pintiv off (`isEnabled = false`): a where-to-find tip on show goes, with no
+    /// event, and none shows while it stays off (`isAllowed`).
+    func turnedOff() {
+        anchorTouchedAt = nil
+        hideWhereToFind()
+        cancelCheck()
+    }
+
     /// Feedback is opening: a where-to-find tip on show goes (it was seen).
     func feedbackWillOpen() {
         // The anchor was touched just before: the tap on it opened feedback, so the tip is done.
@@ -743,7 +773,7 @@ final class TourCoordinator {
 
     /// Starts the check for the where-to-find tip due now, if any.
     func evaluate() {
-        guard let state, started, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive() else { return }
+        guard let state, started, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive() else { return }
         guard let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else {
             cancelCheck()
             return
@@ -768,9 +798,19 @@ final class TourCoordinator {
         check = nil
     }
 
-    /// One check: shows the tip when its moment is right, else looks again in a second.
+    /// One check: shows the tip when its moment is right, else looks again in a second. A wrapper's
+    /// anchor is measured again first.
     func tick() {
         guard let state, showingTip == nil, isAllowed(), !isRemotelyOff, isAppActive(),
+              TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) == .whereToFind,
+              anchorView is PintivTourAnchorRefreshing else { return look() }
+        afterAnchorRefresh { [weak self] in self?.look() }
+    }
+
+    /// The check itself, on the anchor's frame as it is now.
+    private func look() {
+        // Held (`Pintiv.holdsPrompts`): no look until the hold ends (its end looks again).
+        guard let state, showingTip == nil, isAllowed(), !isHeld(), !isRemotelyOff, isAppActive(),
               let tip = TourRules.whereToFindTip(state: state, config: config, hasAnchor: hasAnchor) else { return }
         // The unanchored tip never before its 5 seconds in the foreground.
         var wait: TimeInterval = 1
@@ -782,7 +822,7 @@ final class TourCoordinator {
                 early = true
             }
         }
-        if !early, !isPintivUIShowing(), !keyboardShowing, show(tip) { return }
+        if !early, !isPintivUIShowing(), !keyboardShowing, !isAppBusy(), show(tip) { return }
         // Bounded: at most `maxChecksPerActivation` looks per activation (10 minutes); the next
         // activation, anchor or close of feedback starts again.
         checksThisActivation += 1
@@ -883,12 +923,30 @@ final class TourCoordinator {
             guard let self else { return }
             self.check = nil
             guard self.showingTip == .whereToFind else { return }
-            guard !self.isPintivUIShowing(), !self.keyboardShowing, let found = self.anchorSpotlightIfVisible() else {
-                self.hideWhereToFind()
-                return
+            self.afterAnchorRefresh { [weak self] in
+                guard let self, self.showingTip == .whereToFind, self.check == nil else { return }
+                guard !self.isPintivUIShowing(), !self.keyboardShowing, let found = self.anchorSpotlightIfVisible() else {
+                    self.hideWhereToFind()
+                    return
+                }
+                self.presenter?.retarget(found)
+                self.followAnchor()
             }
-            self.presenter?.retarget(found)
-            self.followAnchor()
+        }
+    }
+
+    /// The longest wait for a wrapper's anchor to be measured again (`PintivTourAnchorRefreshing`).
+    static let anchorRefreshWait: TimeInterval = 0.25
+
+    /// Runs `body` once a wrapper's anchor is measured again: when it says it's done, or after
+    /// `anchorRefreshWait`, whichever comes first, once. At once for any other anchor.
+    private func afterAnchorRefresh(_ body: @escaping @MainActor () -> Void) {
+        guard let refreshing = anchorView as? PintivTourAnchorRefreshing else { return body() }
+        let once = TourOnce(body)
+        let wait = schedule(Self.anchorRefreshWait) { once.run() }
+        refreshing.pintivRefreshTourAnchor {
+            wait.cancel()
+            once.run()
         }
     }
 
@@ -896,6 +954,22 @@ final class TourCoordinator {
         guard showingTip == tip else { return }
         hideWhereToFind()
         TourEvents.emit(.done(tip))
+    }
+
+    /// A fresh config changed what shows: it is kept (as an open keeps it), the where-to-find tip
+    /// on show goes when the config turned it (or feedback) off, and otherwise takes its Branding.
+    func freshConfig(animated: Bool, tourChanged: Bool = true) {
+        // Kept only when its tour or off switch changed (a small save off the main thread).
+        if tourChanged { rememberConfig() }
+        guard showingTip != nil, let presenter else { return }
+        switch readConfig() {
+        case .off:
+            hideWhereToFind()
+        case .on(let tour, _) where !tour.whereToFind:
+            hideWhereToFind()
+        default:
+            presenter.restyle(theme: PintivBranding.current(), animated: animated)
+        }
     }
 
     private func hideWhereToFind() {
@@ -1035,5 +1109,18 @@ public struct PintivTour: Sendable {
     private final class WeakAnchor: @unchecked Sendable {
         weak var view: UIView?
         init(_ view: UIView?) { self.view = view }
+    }
+}
+
+/// Runs its body once, however many times it's asked (the refresh's answer and its wait both ask).
+@MainActor
+private final class TourOnce {
+    private var body: (@MainActor () -> Void)?
+    init(_ body: @escaping @MainActor () -> Void) { self.body = body }
+
+    func run() {
+        let body = self.body
+        self.body = nil
+        body?()
     }
 }

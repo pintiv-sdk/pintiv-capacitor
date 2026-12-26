@@ -26,6 +26,7 @@ public final class PintivPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "pointOut", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setFloatingButtonEnabled", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setEnabled", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setHoldsPrompts", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setTheme", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "excludeScreens", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setScreen", returnType: CAPPluginReturnPromise),
@@ -38,8 +39,8 @@ public final class PintivPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     /// This package's version, named in every request's `User-Agent` when the page doesn't say
-    /// (`pintiv-capacitor/0.1.0 pintiv-ios/<version>`).
-    static let version = "0.1.0"
+    /// (`pintiv-capacitor/0.2.0 pintiv-ios/<version>`).
+    static let version = "0.2.0"
 
     /// Answers the iOS SDK's question about the web view with the page's answer. Held here (the
     /// SDK holds providers weakly). Main thread only.
@@ -105,6 +106,13 @@ public final class PintivPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve()
         guard let enabled = call.getBool("enabled") else { return }
         Pintiv.isEnabled = enabled
+    }
+
+    /// `holdsPrompts`: memory only, false at each launch; it can be set before `configure`.
+    @objc func setHoldsPrompts(_ call: CAPPluginCall) {
+        call.resolve()
+        guard let held = call.getBool("held") else { return }
+        Pintiv.holdsPrompts = held
     }
 
     @objc func setTheme(_ call: CAPPluginCall) {
@@ -373,22 +381,33 @@ enum ThemeValues {
 /// An event's properties as the page gets them: counts and short labels only, a property the
 /// event doesn't have left out. The names are the React Native package's (BRIDGE.md's `pintivEvent`).
 enum EventValues {
-    /// Every property the page gets. The iOS SDK's `filters`, `target` and `sample` aren't among them yet.
+    /// Every property the page gets: every one the iOS SDK's events have, `axis` (`pinModeScrolled`,
+    /// from the SDK's release that scrolls the app in pin mode), and `answer`
+    /// (`reporterAskAnswered`, "Is this fixed for you?"), which came after 0.7.0: read by name, as when this
+    /// half built against 0.7.0 (0.9.1, its minimum now, has both).
     static let names: Set<String> = [
         "count", "anchored", "byScroll", "byScreen", "offscreen", "sent", "imagesCount", "waitSeconds",
         "scope", "tool", "entry", "side", "tip", "reason", "charsBucket", "screenshot", "source", "via", "emoji",
-        "from", "haptics", "drew", "updates", "on", "placementNamed",
+        "from", "haptics", "drew", "updates", "on", "placementNamed", "filters", "target", "sample", "size",
+        "answer", "axis",
     ]
+    /// The most labels passed on in a list (`filters`: the SDK names five).
+    static let maxListLabels = 20
 
     /// The properties set, read by name, so a property the iOS SDK names is passed on as it is.
-    static func dictionary(_ properties: PintivEventProperties) -> [String: Any] {
+    static func dictionary(_ properties: PintivEventProperties) -> [String: Any] { dictionary(reflecting: properties) }
+
+    /// The same, for any value with the SDK's property names and types (the tests' stand-in: the SDK's
+    /// properties can't be made outside it).
+    static func dictionary(reflecting subject: Any) -> [String: Any] {
         var out: [String: Any] = [:]
-        for child in Mirror(reflecting: properties).children {
+        for child in Mirror(reflecting: subject).children {
             guard let name = child.label, names.contains(name) else { continue }
             switch child.value {
             case let value as Int?: if let value { out[name] = value }
             case let value as String?: if let value { out[name] = value }
             case let value as Bool?: if let value { out[name] = value }
+            case let value as [String]?: if let value { out[name] = Array(value.prefix(maxListLabels)) }
             default: break
             }
         }

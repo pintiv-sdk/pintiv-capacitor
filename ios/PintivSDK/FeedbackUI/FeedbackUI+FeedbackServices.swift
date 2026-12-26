@@ -13,8 +13,11 @@ protocol FeedbackSending: AnyObject, Sendable {
     func updateDraft(id: UUID, _ change: (inout Draft) -> Void) -> Draft?
     /// Feedback closed with the draft kept: its 24 hours start now.
     func keepDraft(id: UUID)
-    /// Drops the draft if it is still `id`.
+    /// Drops the draft if it is still `id` (on disk too).
     func removeDraft(id: UUID)
+    /// The draft to offer back when feedback opens: the live one, else the one kept on disk from
+    /// an earlier launch. May read the disk: call it off the main thread.
+    func keptDraft() -> Draft?
     /// Sends the draft (retrying, with its own idempotency key). Success means a `2xx`.
     func submit(draftId: UUID) async -> Result<String?, APIFailure>
     /// As `submit`, but a send that finds no connection is saved on the device (the outbox) to
@@ -29,6 +32,19 @@ protocol FeedbackSending: AnyObject, Sendable {
     /// The draft is held for Undo's seconds (`held`), or not any more: a reset in those seconds
     /// keeps it for its sender. Memory only.
     func setHeld(draftId: UUID, held: Bool)
+    /// Whether the person was told "Sent" (online at Send): if the send ends saved for later, its
+    /// report is quiet (sent later out of sight, no pill). False clears an earlier mark.
+    func setQuiet(draftId: UUID, _ quiet: Bool)
+    /// The person deleted their just-sent pin before it landed: its report (sent under `key`) is
+    /// never sent again, after a relaunch too, and is deleted on the server if it lands anyway.
+    /// Reads and writes the disk: off the main thread.
+    func withdraw(idempotencyKey key: String)
+    /// The feedback ID the report sent under `key` landed as, when known (a quiet retry's later
+    /// send included). Memory only.
+    func landedId(idempotencyKey key: String) -> String?
+    /// Whether the refused comment `draftId` was set aside because a newer draft had taken its
+    /// place (offered back once nothing newer is open). Memory only.
+    func isSetAside(draftId: UUID) -> Bool
 }
 
 /// What the sign-in sheet needs from the network. In the app it is `PintivNetwork`.
@@ -59,6 +75,11 @@ extension SignInClient {
 extension FeedbackSending {
     /// Fakes: nothing to keep at a reset.
     func setHeld(draftId: UUID, held: Bool) {}
+    func setQuiet(draftId: UUID, _ quiet: Bool) {}
+    /// Fakes: nothing kept on the device.
+    func withdraw(idempotencyKey key: String) {}
+    func landedId(idempotencyKey key: String) -> String? { nil }
+    func isSetAside(draftId: UUID) -> Bool { false }
 
     /// Fakes: the send starts in a task (they read their drafts as they like).
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> {
@@ -72,14 +93,18 @@ extension FeedbackSending {
         case .failure(let failure): return .failed(failure)
         }
     }
+
+    /// Fakes keep their draft in memory only.
+    func keptDraft() -> Draft? { liveDraft() }
 }
 
 extension PintivNetwork: FeedbackSending {
     func submitOrSave(draftId: UUID) async -> SubmitOutcome { await submitOrSave(draftId: draftId, saveOffline: true) }
     func beginSubmitOrSave(draftId: UUID) -> Task<SubmitOutcome, Never> { beginSubmitOrSave(draftId: draftId, saveOffline: true) }
     func updateDraft(id: UUID, _ change: (inout Draft) -> Void) -> Draft? { drafts.update(id: id, change) }
-    func keepDraft(id: UUID) { drafts.keep(id: id) }
+    func keepDraft(id: UUID) { drafts.keep(id: id, sender: { [weak self] in self?.draftSender() }) }
     func removeDraft(id: UUID) { drafts.remove(id: id) }
+    func isSetAside(draftId: UUID) -> Bool { drafts.isSetAside(id: draftId) }
 }
 
 extension PintivNetwork: SignInClient {
@@ -94,7 +119,7 @@ extension PintivNetwork: SignInClient {
 struct FeedbackServices {
     var sending: FeedbackSending
     var signIn: SignInClient
-    /// Drives the "Still sending…" and success timers (a fake clock in tests).
+    /// Drives the Undo hold and the toasts' timers (a fake clock in tests).
     var clock: PintivClock
     /// Pins on the screen: the pins routes and the config's pins setup. Nil: pins stay off.
     var pins: PinsClient? = nil
@@ -130,6 +155,12 @@ protocol PinsClient: AnyObject, Sendable {
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`.
     func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
                           on: Bool) async -> Result<ReplyReactionState, APIFailure>
+    /// `setReaction` with where the reaction was picked (`?from=`, for the server's counts only).
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool,
+                     from: String?) async -> Result<ReactionState, APIFailure>
+    /// `setReplyReaction` with where the reaction was picked.
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey, on: Bool,
+                          from: String?) async -> Result<ReplyReactionState, APIFailure>
     /// `POST /v1/sdk/feedback/{id}/replies` with up to 3 images (multipart; JSON without
     /// images). The images are JPEGs already shrunk and stripped (`ImageShrinker`).
     func reply(feedbackId: String, text: String, images: [Data]) async -> Result<PinReply, APIFailure>
@@ -160,6 +191,17 @@ extension PinsClient {
     func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey,
                           on: Bool) async -> Result<ReplyReactionState, APIFailure> {
         .failure(.invalidRequest)
+    }
+
+    /// Fakes that don't tell where a reaction was picked: the route without it.
+    func setReaction(feedbackId: String, reaction: PinReactionKey, on: Bool,
+                     from: String?) async -> Result<ReactionState, APIFailure> {
+        await setReaction(feedbackId: feedbackId, reaction: reaction, on: on)
+    }
+
+    func setReplyReaction(feedbackId: String, replyId: String, reaction: PinReactionKey, on: Bool,
+                          from: String?) async -> Result<ReplyReactionState, APIFailure> {
+        await setReplyReaction(feedbackId: feedbackId, replyId: replyId, reaction: reaction, on: on)
     }
 
     /// Fakes without archive or delete: refused, so the thread stays and says so.

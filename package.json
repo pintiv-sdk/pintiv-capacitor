@@ -1,7 +1,7 @@
 {
   "name": "@pintiv/capacitor",
-  "version": "0.1.0",
-  "description": "pintiv's Capacitor SDK: visual feedback for Ionic and Capacitor apps, over pintiv's iOS SDK.",
+  "version": "0.2.0",
+  "description": "pintiv's Capacitor SDK: visual feedback for Ionic and Capacitor apps, over pintiv's iOS and Android SDKs.",
   "license": "Apache-2.0",
   "author": "pintiv <support@pintiv.com>",
   "homepage": "https://pintiv.com/docs",
@@ -39,6 +39,9 @@
     "dist/types",
     "ios/Sources",
     "ios/PintivSDK",
+    "android/src/main",
+    "android/build.gradle",
+    "android/gradle.properties",
     "Package.swift",
     "PintivCapacitor.podspec",
     "README.md",
@@ -57,6 +60,9 @@
   "capacitor": {
     "ios": {
       "src": "ios"
+    },
+    "android": {
+      "src": "android"
     }
   },
   "publishConfig": {

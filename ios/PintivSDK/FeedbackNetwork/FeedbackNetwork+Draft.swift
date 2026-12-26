@@ -57,6 +57,9 @@ package struct Draft: Sendable, Equatable {
     package var touchedAt: Date
     package var comment: String = ""
     package var pin: DraftPin?
+    /// About the whole screen rather than one spot: sent as `meta.target:
+    /// screen`, never with a pin, an anchor or the drawing's pin (`pin` and `anchor` stay nil).
+    package var wholeScreen = false
     /// What the pin points at (pins on: recorded at drop), sent as `meta.anchor` with the pin.
     package var anchor: PinAnchor?
     /// The drawing's marks, sent as `meta.annotations` with the screenshot only. "Hide" is
@@ -81,22 +84,27 @@ package struct Draft: Sendable, Equatable {
     /// The project and API it was written for (`APIBase.scope(projectKey:)`); it is never sent to,
     /// or offered back on, another API. Nil for a draft made without one (tests).
     package var scope: String?
+    /// Whose draft it is, as kept on disk: the outbox's one-way hash of the identified person
+    /// (`OutboxIdentity.who`, `anon` without one; never a token), so a draft read back from disk is
+    /// never offered to anyone else. Nil for a draft in memory only ("" when the file had none).
+    package var sender: String?
     /// The `meta` as first sent under `idempotencyKey`, replayed as is on every retry and
     /// "Try again" (so a changed locale or app version can't alter it).
     package var sentMeta: SubmissionMeta?
 
     /// Whether the content the user can change differs.
     func sameContent(as other: Draft) -> Bool {
-        comment == other.comment && pin == other.pin && anchor == other.anchor && annotations == other.annotations
+        comment == other.comment && pin == other.pin && wholeScreen == other.wholeScreen && anchor == other.anchor && annotations == other.annotations
             && type == other.type && screenshot == other.screenshot && images == other.images
             && capture == other.capture && screenId == other.screenId && contactEmail == other.contactEmail
             && updatesChoice == other.updatesChoice
     }
 }
 
-/// The one live draft, held in memory until it is sent, discarded or 24 hours old. Never written
-/// to disk, so it is gone when the app is terminated. Reopening feedback while it lives offers it
-/// back (the composer reads `live()`).
+/// The one live draft, held in memory until it is sent, discarded or 24 hours old. A draft kept
+/// when feedback closes before Send (`keep`) is also written to `file`, so it
+/// survives the app being ended: `restoreKept()` reads it back. Reopening feedback while it lives
+/// offers it back ("Continue your comment?").
 package final class DraftStore: @unchecked Sendable {
     /// "Close keeps the draft for 24 hours."
     package static let lifetime: TimeInterval = 24 * 60 * 60
@@ -104,9 +112,117 @@ package final class DraftStore: @unchecked Sendable {
     private let lock = NSLock()
     private var draft: Draft?
     private let clock: PintivClock
+    /// Where a kept draft is written; nil: memory only (tests, a process without a container).
+    private let file: DraftFile?
+    /// Bumped by every removal and discard (under `lock`): a disk read or save that started before
+    /// one never brings the draft back after it (`reset()` during the read).
+    private var epoch = 0
+    /// Refused comments whose place a newer draft had taken (`setAside`), oldest first, in memory
+    /// only: each is offered back once nothing newer is live or kept. At most `maxAside`.
+    private var aside: [Draft] = []
+    /// The most refused comments set aside at once (the oldest goes first).
+    package static let maxAside = 3
+    /// The most bytes of screenshots and images the set-aside comments hold in memory at once
+    /// (about one comment at the limits): the oldest goes first, the newest always stays.
+    package static let maxAsideBytes = 12 * 1024 * 1024
 
-    package init(clock: PintivClock) {
+    package init(clock: PintivClock, file: DraftFile? = nil) {
         self.clock = clock
+        self.file = file
+    }
+
+    /// The live draft, or else the one kept on disk (read now, then live in memory); nil when
+    /// there's neither. Reads the disk: call it off the main thread.
+    @_optimize(size)
+    package func restoreKept() -> Draft? {
+        if let current = live() { return current }
+        lock.lock()
+        let start = epoch
+        lock.unlock()
+        guard let loaded = file?.load() else { return takeAside() }
+        lock.lock()
+        defer { lock.unlock() }
+        // Another draft started meanwhile: it wins (the kept one stays on disk for later).
+        if let current = liveLocked() { return current }
+        // Removed or discarded (`reset()`) while it was read: it stays gone.
+        guard epoch == start else { return nil }
+        draft = loaded
+        return loaded
+    }
+
+    /// A refused comment set aside, made the live draft again (the newest first) when none is live.
+    private func takeAside() -> Draft? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let current = liveLocked() { return current }
+        let now = clock.now()
+        aside.removeAll { abs(now.timeIntervalSince($0.touchedAt)) >= DraftStore.lifetime }
+        guard let next = aside.popLast() else { return nil }
+        draft = next
+        return next
+    }
+
+    /// A comment refused after a newer draft took its place: kept in memory (never in place of the
+    /// newer one) and offered back once nothing newer is live or kept. It gets a new idempotency
+    /// key (the refused send made nothing). The oldest goes beyond `maxAside`. `ifEpoch`: the
+    /// `asideEpoch` read before the caller checked the sender; a `forgetAside` since (an `identify`
+    /// in between) means nothing is set aside.
+    package func setAside(_ refused: Draft, ifEpoch epoch: Int? = nil) {
+        var kept = refused
+        kept.idempotencyKey = UUID().uuidString.lowercased()
+        kept.sentMeta = nil
+        kept.touchedAt = clock.now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard draft?.id != refused.id, epoch.map({ $0 == asideForgets }) ?? true else { return }
+        aside.removeAll { $0.id == refused.id }
+        aside.append(kept)
+        if aside.count > DraftStore.maxAside { aside.removeFirst(aside.count - DraftStore.maxAside) }
+        while aside.count > 1, aside.reduce(0, { $0 + DraftStore.bytes(of: $1) }) > DraftStore.maxAsideBytes {
+            aside.removeFirst()
+        }
+    }
+
+    /// The screenshot's and images' bytes a draft holds in memory.
+    static func bytes(of draft: Draft) -> Int {
+        draft.images.reduce(draft.screenshot?.count ?? 0) { $0 + $1.count }
+    }
+
+    /// Forgets every refused comment set aside (`setAside`), leaving the live and kept drafts.
+    /// Memory only.
+    package func forgetAside() {
+        lock.lock()
+        aside = []
+        asideForgets &+= 1
+        lock.unlock()
+    }
+
+    /// Bumped by each `forgetAside` (see `setAside(_:ifEpoch:)`).
+    private var asideForgets = 0
+    package var asideEpoch: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return asideForgets
+    }
+
+    /// Whether the refused comment `id` is set aside (`setAside`). Memory only.
+    package func isSetAside(id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return aside.contains { $0.id == id }
+    }
+
+    /// Forgets the live draft `id` in memory only (one kept on disk stays): it isn't offered to
+    /// whoever is using the app now.
+    package func forgetMemory(id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if draft?.id == id { draft = nil }
+    }
+
+    /// Waits for the kept draft's queued writes. For tests.
+    package func waitForFile() {
+        file?.waitForWrites()
     }
 
     /// The live draft, or nil (an expired one is dropped here).
@@ -173,22 +289,52 @@ package final class DraftStore: @unchecked Sendable {
         return meta
     }
 
-    /// Feedback closed with the draft kept: its 24 hours start now.
-    package func keep(id: UUID) {
-        update(id: id) { _ in }
+    /// Feedback closed with the draft kept: its 24 hours start now, and it is written to disk
+    /// (in place of any draft kept before), so it survives the app being ended.
+    /// `sender`: whose it is, worked out off the main thread when the file is written.
+    package func keep(id: UUID, sender: @escaping @Sendable () -> String? = { nil }) {
+        // The epoch first: a discard after this read is queued before the save, which then skips.
+        lock.lock()
+        let current = epoch
+        lock.unlock()
+        guard let kept = update(id: id, { _ in }) else { return }
+        file?.save(kept, epoch: current, sender: sender)
     }
 
-    /// Drops the draft if it is still `id` (after it was sent).
+    /// Deletes the kept draft on disk once it is 24 hours old (queued, off the main thread).
+    package func pruneExpired() {
+        file?.deleteIfExpired()
+    }
+
+    /// Drops the draft if it is still `id` (sent, discarded), on disk too.
     package func remove(id: UUID) {
         lock.lock()
-        defer { lock.unlock() }
         if draft?.id == id { draft = nil }
+        aside.removeAll { $0.id == id }
+        epoch += 1
+        lock.unlock()
+        file?.delete(id: id)
     }
 
-    /// Drops any draft.
+    /// Drops any draft, on disk too (`reset()`, a host switch).
     package func discard() {
         lock.lock()
-        defer { lock.unlock() }
         draft = nil
+        aside = []
+        epoch += 1
+        let current = epoch
+        lock.unlock()
+        file?.delete(id: nil, epoch: current)
+    }
+
+    /// Forgets the draft in memory only (the host the app sends to changed): one kept on disk stays,
+    /// and is offered only on the host it was written for (`PintivNetwork.liveDraft` checks).
+    @_optimize(size)
+    package func forgetMemory() {
+        lock.lock()
+        draft = nil
+        aside = []
+        epoch += 1
+        lock.unlock()
     }
 }

@@ -52,6 +52,18 @@ package struct OutboxItem: Sendable, Equatable {
     /// until that send failed and kept it. One a later flush finds still `pending` (the app ended
     /// mid-upload) is sent like any other, but isn't counted as a saved report sent.
     package var pending: Bool? = nil
+    /// How many resends of it were refused for its project key (`401` `invalid_project_key`: the
+    /// key was revoked or rotated) (nil: none). At
+    /// `PintivNetwork.keyRefusalLimit` it is deleted, never tried again.
+    package var keyRefusals: Int? = nil
+    /// The person was told "Sent" (online at Send): when a flush sends it later, that's out of
+    /// sight, not counted for the "saved reports sent" pill (its events still go). Nil: told it
+    /// was saved.
+    package var quiet: Bool? = nil
+    /// Why it waits (`OutboxWait`'s raw value), when its wait can end early: no answer at all
+    /// (the network coming back ends it) or a refused identity token or session (a new token or
+    /// sign-in ends it). Nil: a server that couldn't take it, or no wait.
+    package var waitReason: String? = nil
 
     /// The version this SDK writes. 1: 0.4.0 and before (no `version` field). 2: `version`,
     /// `failures` and `notBefore`.
@@ -80,7 +92,9 @@ extension OutboxItem {
                   process: json.string("process"), epoch: json.int("epoch"),
                   imageBytes: json.optionalIntArray("imageBytes"), customerHash: json.optionalString("customerHash"),
                   version: json.optionalInt("version"), failures: json.optionalInt("failures"),
-                  notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"))
+                  notBefore: json.optionalMillisecondsDate("notBefore"), pending: json.optionalBool("pending"),
+                  keyRefusals: json.optionalInt("keyRefusals"), quiet: json.optionalBool("quiet"),
+                  waitReason: json.optionalString("waitReason"))
         if json.failed { return nil }
     }
 
@@ -99,8 +113,21 @@ extension OutboxItem {
         if let failures { object["failures"] = failures }
         if let notBefore { object["notBefore"] = try StoredJSONWriter.millisecondsDate(notBefore) }
         if let pending { object["pending"] = pending }
+        if let keyRefusals { object["keyRefusals"] = keyRefusals }
+        if let quiet { object["quiet"] = quiet }
+        if let waitReason { object["waitReason"] = waitReason }
         return try StoredJSONWriter.data(object)
     }
+}
+
+/// What a saved report's wait is for, when something outside the timer can end it early.
+package enum OutboxWait: String, Sendable, CaseIterable {
+    /// No answer at all (offline, a timeout, DNS, TLS, Low Data Mode): the network coming back
+    /// (or leaving Low Data Mode) ends the wait.
+    case network
+    /// The identity token or the pintiv session was refused (`401`): a new token or a sign-in
+    /// ends the wait.
+    case auth
 }
 
 /// How a send from the composer ended.
@@ -123,6 +150,9 @@ package enum OutboxEvent: Sendable, Equatable {
     case saved
     /// A saved report was sent, `waitSeconds` after it was saved.
     case sent(waitSeconds: Int)
+    /// The saved report just sent was a comment on the whole screen (`meta.target: screen`),
+    /// right after its `sent`.
+    case wholeScreenSent
     /// A flush sent `count` saved reports (more than 0).
     case flushed(count: Int)
     /// The person discarded a saved report.
@@ -141,7 +171,8 @@ package enum OutboxExpiry: String, Sendable, Equatable {
     case signOut
     /// The app switched API hosts.
     case hostChange
-    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`).
+    /// The server refused it when it was sent again (a `4xx` other than `408`, `429` or `401`), or
+    /// refused its project key `PintivNetwork.keyRefusalLimit` times.
     case refused
     /// Deleted unread: its file couldn't be decoded, had a name the outbox never makes, or its
     /// screenshot or an image was gone or not the size saved.
@@ -374,10 +405,11 @@ package final class OutboxStore: @unchecked Sendable {
 
     /// Records a failed resend of `id` on disk (its `failures` and `notBefore`), so the backoff
     /// holds across launches. Nothing when it's gone or can't be read.
-    package func recordFailure(id: String, failures: Int, notBefore: Date) {
+    package func recordFailure(id: String, failures: Int, notBefore: Date, waitReason: String? = nil) {
         update(id: id) {
             $0.failures = failures
             $0.notBefore = notBefore
+            $0.waitReason = waitReason
         }
     }
 
@@ -612,6 +644,89 @@ package final class OutboxStore: @unchecked Sendable {
         } catch {
             PintivNetLog.debug("outbox: no folder")
             return false
+        }
+    }
+}
+
+// MARK: Reports withdrawn from a just-sent pin
+
+/// A report the person deleted from their just-sent pin before it landed: never sent again (after
+/// a relaunch too), and deleted on the server once it lands anyway (`feedbackId`, known from the
+/// answer). Keys only: no text.
+package struct WithdrawnReport: Equatable, Sendable {
+    package var key: String
+    /// The feedback it landed as, while its delete on the server is still to do.
+    package var feedbackId: String?
+}
+
+extension OutboxStore {
+    /// At most this many withdrawn keys are kept.
+    package static let maxWithdrawn = 50
+
+    /// Beside the outbox's folder (`outbox.withdrawn/`), so the folder's own clean-up never sees it:
+    /// one file per key, named by it, holding the feedback ID it landed as (empty until then).
+    private static func withdrawnFolder(_ directory: URL) -> URL {
+        directory.deletingLastPathComponent().appendingPathComponent(directory.lastPathComponent + ".withdrawn",
+                                                                     isDirectory: true)
+    }
+
+    /// The person deleted the report sent under `key` before it landed: the key is kept, and every
+    /// saved report with it is deleted but those in `keeping` (being sent now: their send ends
+    /// and checks the key).
+    package func withdraw(key: String, keeping: Set<String>) {
+        guard OutboxStore.isSafeName(key) else { return }
+        lock.pintivLocked {
+            let folder = Self.withdrawnFolder(directory)
+            guard prepareDirectory(), (try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)) != nil
+            else { return }
+            try? Data().write(to: folder.appendingPathComponent(key), options: [.atomic])
+            let items = itemsLocked()
+            for item in items where item.idempotencyKey == key && !keeping.contains(item.id) {
+                removeFilesLocked(item.id)
+            }
+            // Bounded: past `maxWithdrawn`, the keys with no delete waiting on the server go (their
+            // saved copies were deleted with them): never this one.
+            let names = (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []
+            guard names.count > OutboxStore.maxWithdrawn else { return }
+            for name in names where name != key {
+                let file = folder.appendingPathComponent(name)
+                if (try? Data(contentsOf: file))?.isEmpty != false { try? fileManager.removeItem(at: file) }
+            }
+        }
+    }
+
+    /// Whether the report sent under `key` was withdrawn.
+    package func isWithdrawn(_ key: String) -> Bool {
+        OutboxStore.isSafeName(key)
+            && fileManager.fileExists(atPath: Self.withdrawnFolder(directory).appendingPathComponent(key).path)
+    }
+
+    /// A withdrawn report landed as `feedbackId` (nil: deleted on the server, its key is no longer
+    /// needed).
+    package func withdrawnLanded(key: String, feedbackId: String?) {
+        guard isWithdrawn(key) else { return }
+        let file = Self.withdrawnFolder(directory).appendingPathComponent(key)
+        if let feedbackId { try? Data(feedbackId.utf8).write(to: file, options: [.atomic]) } else { try? fileManager.removeItem(at: file) }
+    }
+
+    /// The withdrawn reports that landed and still wait for their delete on the server.
+    package func withdrawnToDelete() -> [WithdrawnReport] {
+        Self.landedWithdrawn(directory)
+    }
+
+    /// Whether a withdrawn report that landed waits for its delete on the server, by reading the
+    /// folder beside `outboxDirectory` alone (the outbox's look before a flush). Off the main thread.
+    package static func withdrawnWaitsForDelete(outboxDirectory directory: URL) -> Bool {
+        !landedWithdrawn(directory).isEmpty
+    }
+
+    private static func landedWithdrawn(_ directory: URL) -> [WithdrawnReport] {
+        let folder = withdrawnFolder(directory)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).prefix(maxWithdrawn).compactMap { key in
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent(key)), (1...128).contains(data.count) else {
+                return nil
+            }
+            return WithdrawnReport(key: key, feedbackId: String(decoding: data, as: UTF8.self))
         }
     }
 }

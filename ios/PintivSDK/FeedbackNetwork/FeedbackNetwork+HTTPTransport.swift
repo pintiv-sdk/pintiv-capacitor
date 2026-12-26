@@ -40,13 +40,49 @@ package protocol HTTPTransporting: Sendable {
     func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure>
 }
 
+#if DEBUG
+/// Debug builds only: while the in-app stub is on (`Pintiv.useStubNetwork`), no `HTTPTransport` reaches
+/// a pintiv host. The app's own network (the one outside the stub's) has its usage counts' batches
+/// answered by the stub (so a sample's test sees what they were sent with); every other request of it (a
+/// config refresh, the tour's config fetch, an error report) fails as offline, so nothing the stub makes up
+/// is kept as the app's (its branding, its flags, its config). Nil: the network as usual.
+package enum HTTPTransportDebugStub {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var stub: HTTPTransporting?
+
+    /// Whether the stub answers `request` (the usage counts' batches), else it fails as offline.
+    package static func answered(_ request: APIRequest) -> Bool {
+        request.method == .post && request.path == "/v1/sdk/events"
+    }
+
+    package static var transport: HTTPTransporting? {
+        get { lock.withLock { stub } }
+        set { lock.withLock { stub = newValue } }
+    }
+}
+#endif
+
 /// The SDK's only way to the network: an ephemeral `URLSession` (no cookies, no URL cache, no
 /// credential storage: nothing written to disk), HTTPS only (plain HTTP to the loopback host
 /// alone), a 15 s request timeout and no redirects.
 package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
     package static let requestTimeout: TimeInterval = 15
-    /// The longest a whole request may take, upload included.
+    /// The longest a whole request with a small body may take, upload included. A larger body
+    /// gets longer (`resourceTimeout(forBodyBytes:)`), at most `maxResourceTimeout`.
     package static let resourceTimeout: TimeInterval = 60
+    /// The longest any request may take, however large its body (the session's own limit).
+    package static let maxResourceTimeout: TimeInterval = 300
+    /// The slowest upload a request's time limit allows for, in bytes a second.
+    package static let slowestUploadBytesPerSecond: Double = 50_000
+
+    /// The time limit for a request whose body is `bytes` long: `resourceTimeout`, plus the time
+    /// the body takes at `slowestUploadBytesPerSecond`, at most `maxResourceTimeout`. A large
+    /// screenshot with images on a slow connection gets the time it needs, and a stuck request
+    /// still ends.
+    package static func resourceTimeout(forBodyBytes bytes: Int) -> TimeInterval {
+        let upload = Double(max(0, bytes)) / slowestUploadBytesPerSecond
+        return min(maxResourceTimeout, resourceTimeout + upload)
+    }
     /// Responses larger than this are not read (the API's are a few hundred bytes).
     package static let maxResponseBytes = 64 * 1024
     /// The most any request may ask to read (`APIRequest.maxResponseBytes`: the pins routes).
@@ -75,7 +111,8 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.timeoutIntervalForRequest = requestTimeout
-        configuration.timeoutIntervalForResource = resourceTimeout
+        // Each request's own limit (by its body's size) is kept in `send`; this is the most any gets.
+        configuration.timeoutIntervalForResource = maxResourceTimeout
         configuration.waitsForConnectivity = false
         configuration.httpMaximumConnectionsPerHost = 2
         configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
@@ -86,6 +123,12 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
     }
 
     package func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure> {
+        #if DEBUG
+        // The in-app stub is on: nothing leaves the device (`HTTPTransportDebugStub`).
+        if let stub = HTTPTransportDebugStub.transport {
+            return HTTPTransportDebugStub.answered(request) ? await stub.send(request) : .failure(.network)
+        }
+        #endif
         // The base the request's credentials were read for, so a host switch while it waits or
         // retries never sends it (with its key and session) to another API.
         let base = request.base ?? baseProvider()
@@ -93,6 +136,33 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
               scheme == "https" || (scheme == "http" && APIBase.isLoopback(base.host)) else {
             return .failure(.invalidRequest)
         }
+        if Task.isCancelled { return .failure(.cancelled) }
+        // Its own time limit, by its body's size: past it the request is cancelled, and that is
+        // no answer (`network`), as a timeout is.
+        let limit = timeLimit(urlRequest.httpBody?.count ?? 0)
+        let expired = ExpiryFlag()
+        let work = Task { await self.load(urlRequest, maxResponseBytes: request.maxResponseBytes) }
+        let watchdog = Task {
+            let nanoseconds = UInt64(max(0, min(limit, HTTPTransport.maxResourceTimeout)) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            expired.set()
+            work.cancel()
+        }
+        let result = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        watchdog.cancel()
+        if expired.isSet, case .failure = result { return .failure(.network) }
+        return result
+    }
+
+    /// The request's time limit for a body of that many bytes (tests give a short one).
+    package var timeLimit: @Sendable (Int) -> TimeInterval = { HTTPTransport.resourceTimeout(forBodyBytes: $0) }
+
+    private func load(_ urlRequest: URLRequest, maxResponseBytes: Int) async -> Result<HTTPResponse, TransportFailure> {
         if Task.isCancelled { return .failure(.cancelled) }
         do {
             // Read as a stream and stopped past the cap: a misbehaving server or proxy can't make
@@ -102,7 +172,7 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
                 bytes.task.cancel()
                 return .failure(.network)
             }
-            let maxBytes = min(HTTPTransport.largestResponseBytes, max(0, request.maxResponseBytes))
+            let maxBytes = min(HTTPTransport.largestResponseBytes, max(0, maxResponseBytes))
             if http.expectedContentLength > Int64(maxBytes) {
                 bytes.task.cancel()
                 return .failure(.network)
@@ -130,6 +200,14 @@ package final class HTTPTransport: HTTPTransporting, @unchecked Sendable {
     }
 }
 
+/// Set once a request's time limit is over (read after it ends).
+private final class ExpiryFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 /// Refuses every redirect: the API never redirects, and a redirect must never take a request
 /// (with its key, token or session) somewhere else.
 private final class RedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -151,7 +229,7 @@ package struct SystemClock: PintivClock {
     package func now() -> Date { Date() }
     package func sleep(seconds: TimeInterval) async throws {
         guard seconds > 0, seconds.isFinite else { return }
-        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        try await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
     }
 }
 

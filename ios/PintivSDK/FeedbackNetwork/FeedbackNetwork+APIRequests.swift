@@ -3,7 +3,7 @@ import Foundation
 /// The SDK's version, sent in each submission's `meta.sdkVersion` and in `X-Pintiv-Sdk-Version` on
 /// `GET /v1/sdk/config`: the one place it is set.
 package enum PintivSDKInfo {
-    package static let version = "0.6.0"
+    package static let version = "0.9.1"
 }
 
 /// What `GET /v1/sdk/config` tells the API about the SDK and the app, for the project's install
@@ -80,9 +80,10 @@ package struct InstallReport: Sendable, Equatable {
 
 /// The kind of build the SDK runs in, sent as `X-Pintiv-Build` on the in-app features' routes (pins,
 /// threads, replies, upvotes, similar, My feedback and seen: the ones the spec gives the header; the
-/// server uses it for features set to `testers`), and on the config and the two capture routes for
-/// App Review (on the config with the app's version and build: `AppBuild`). Nothing about the
-/// device, the user or the app beyond it.
+/// server uses it for features set to `testers`), on the config and the two capture routes for
+/// App Review (on the config with the app's version and build: `AppBuild`), and on submissions (the
+/// server counts a tester build's first report as App Review's). Nothing about the device, the user
+/// or the app beyond it.
 package enum BuildKind: String, Sendable, Equatable, CaseIterable {
     /// The SDK compiled with `DEBUG`.
     case debug
@@ -102,6 +103,64 @@ package enum BuildKind: String, Sendable, Equatable, CaseIterable {
         if isTestFlight { return .testflight }
         if isInternalBuild { return .internal }
         return .store
+    }
+
+    /// The kind from the install's raw facts (see `BuildFacts`). A pure function, tested for every
+    /// combination.
+    package static func detect(_ facts: BuildFacts) -> BuildKind {
+        detect(isDebugBuild: facts.isDebugBuild, isTestFlight: facts.isTestFlight,
+               isInternalBuild: facts.isInternalBuild)
+    }
+}
+
+/// What the SDK can learn about the install, and the rule that decides which installs are tester
+/// builds. Only a Debug build or a TestFlight install counts:
+///
+/// - TestFlight: the App Store receipt is the sandbox one AND the app has no embedded provisioning
+///   profile. Ad hoc, enterprise and development installs carry a profile (and can carry the
+///   sandbox receipt's name too), so they are not TestFlight.
+/// - The staging host counts as internal only in a Debug build or a TestFlight install, so an App
+///   Store, ad hoc or enterprise install configured with the staging host is still a store build.
+/// - Everything else (App Store, ad hoc, enterprise, a Release build run from Xcode) is a store build.
+package struct BuildFacts: Equatable, Sendable {
+    /// The App Store receipt's file name for the sandbox (TestFlight and some other installs).
+    package static let sandboxReceiptName = "sandboxReceipt"
+    /// The App Store receipt's file name for an App Store install.
+    package static let storeReceiptName = "receipt"
+
+    /// The SDK compiled with `DEBUG`.
+    package var isDebugBuild: Bool
+    /// The last path component of the App Store receipt's URL (nil when there is none). The file
+    /// itself is never read.
+    package var receiptName: String?
+    /// Whether the app bundle holds `embedded.mobileprovision`.
+    package var hasProvisioningProfile: Bool
+    /// Whether the app configured pintiv's staging host.
+    package var isStagingHost: Bool
+
+    package init(isDebugBuild: Bool, receiptName: String?, hasProvisioningProfile: Bool, isStagingHost: Bool) {
+        self.isDebugBuild = isDebugBuild
+        self.receiptName = receiptName
+        self.hasProvisioningProfile = hasProvisioningProfile
+        self.isStagingHost = isStagingHost
+    }
+
+    /// A TestFlight install: the sandbox receipt and no provisioning profile.
+    package var isTestFlight: Bool {
+        receiptName == Self.sandboxReceiptName && !hasProvisioningProfile
+    }
+
+    /// The staging host, in a build that may count as internal (Debug or TestFlight).
+    package var isInternalBuild: Bool {
+        isStagingHost && (isDebugBuild || isTestFlight)
+    }
+
+    /// The warning a debug log shows when an App Store receipt meets the staging host (a staging
+    /// build promoted to the App Store): such an install is a store build. Nil otherwise.
+    package var stagingOnStoreWarning: String? {
+        guard isStagingHost, receiptName == Self.storeReceiptName, !hasProvisioningProfile else { return nil }
+        return "pintiv: this App Store install is configured with apiHost: .staging. It counts as an App Store "
+            + "build (no tester features, no App Review). Configure App Store builds with .production."
     }
 }
 
@@ -295,13 +354,21 @@ package enum APIRequests {
     /// For App Review it also names the build: `X-Pintiv-Build` (the kind of build) and, when
     /// the app's are valid, `X-Pintiv-App-Version` and `X-Pintiv-App-Build`; the server answers
     /// `reviewBuild.capture` true only for a tester build named in full.
+    ///
+    /// `ifNoneMatch`: the `ETag` the copy in use came with: the API may answer `304` when nothing
+    /// changed.
     package static func config(_ credentials: RequestCredentials, report: InstallReport = .current,
-                               placement: ConfigPlacement? = nil, app: AppBuild? = .current) -> APIRequest {
+                               placement: ConfigPlacement? = nil, app: AppBuild? = .current,
+                               ifNoneMatch: String? = nil) -> APIRequest {
         var headers = baseHeaders(credentials).merging(report.headers) { base, _ in base }
+        if let ifNoneMatch { headers["If-None-Match"] = ifNoneMatch }
         headers[BuildKind.headerName] = credentials.build.rawValue
         headers.merge(appBuildHeaders(app)) { base, _ in base }
         if let placement { headers.merge(placement.headers) { base, _ in base } }
         if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
+        // The end-user session, when the caller passed one (the check for "Is this fixed for
+        // you?" does, so the server finds the asks of a person signed in to pintiv).
+        if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "getSdkConfig", method: .get, path: "/v1/sdk/config",
                           headers: headers, body: nil, base: credentials.base)
     }
@@ -321,7 +388,8 @@ package enum APIRequests {
 
     /// `POST /v1/submissions`: `meta` as JSON and, when there is one, the masked screenshot, as
     /// `multipart/form-data`, then up to 3 attached images (`image` parts, in order). The identity
-    /// token and the session go along when the SDK has them.
+    /// token and the session go along when the SDK has them, and the kind of build (`X-Pintiv-Build`)
+    /// always, as on the review-build routes.
     package static func submission(_ credentials: RequestCredentials, idempotencyKey: String,
                                    meta: SubmissionMeta, screenshot: Data?, images: [Data] = [],
                                    boundary: String = Multipart.makeBoundary()) -> APIRequest? {
@@ -347,6 +415,10 @@ package enum APIRequests {
         var headers = baseHeaders(credentials)
         headers["Idempotency-Key"] = idempotencyKey
         headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
+        // The kind of build: never part of the idempotency check (the server hashes `meta`, the
+        // screenshot and the images), so a saved report resent under its key goes with the kind of
+        // this launch.
+        headers[BuildKind.headerName] = credentials.build.rawValue
         if let token = credentials.identityToken { headers["Authorization"] = "Bearer \(token)" }
         if let session = credentials.sessionToken { headers["X-Pintiv-Session"] = session }
         return APIRequest(operationId: "createSubmission", method: .post, path: "/v1/submissions",
@@ -431,8 +503,8 @@ package enum APIRequests {
     package static let maxThreadResponseBytes = 1024 * 1024
 
     /// The headers of the in-app features' routes (pins, threads, replies, upvotes, similar, My
-    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes (and, for App Review,
-    /// the config and the capture routes), and the identity
+    /// feedback, seen): `X-Pintiv-Build`, which the spec gives these routes (and the submissions
+    /// route, and, for App Review, the config and the capture routes), and the identity
     /// token and the session when the SDK has them, so the server can tell `mine` and the author.
     @inline(never)
     static func pinsHeaders(_ credentials: RequestCredentials) -> [String: String] {
@@ -471,8 +543,9 @@ package enum APIRequests {
 
     /// `GET /v1/sdk/pins` (nil for an empty screen name: the route needs one; nil too when the
     /// caller filtered on versions or statuses and every value was dropped, because leaving the
-    /// parameter out would ask for all of them instead).
-    package static func pins(_ credentials: RequestCredentials, query: PinsQuery) -> APIRequest? {
+    /// parameter out would ask for all of them instead). `since` is `now` minus the "When" window,
+    /// as a date-time; all time leaves it out.
+    package static func pins(_ credentials: RequestCredentials, query: PinsQuery, now: Date = Date()) -> APIRequest? {
         let screen = DeviceInfo.prefix(query.screen, scalars: SubmissionBuilder.maxScreenIdLength)
         guard !screen.isEmpty else { return nil }
         let versions = joinedFilter(query.versions)
@@ -483,7 +556,7 @@ package enum APIRequests {
         var items = [APIRequest.QueryItem(name: "screen", value: screen)]
         items.append(.init(name: "scope", value: query.scope.rawValue))
         if let versions { items.append(.init(name: "versions", value: versions)) }
-        items.append(.init(name: "since", value: query.since.rawValue))
+        if let since = query.since.parameter(now: now) { items.append(.init(name: "since", value: since)) }
         if let statuses { items.append(.init(name: "status", value: statuses)) }
         let allTypes: [FeedbackType] = [.idea, .problem]
         let types = allTypes.filter(query.types.contains).map(\.rawValue)
@@ -533,23 +606,38 @@ package enum APIRequests {
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/reactions/{reaction}` (nil for a bad ID).
+    /// One of the five goes as its old key, as before (its answer is the older five); any other emoji
+    /// goes as itself, percent-encoded in the URL (its answer is the emoji given). `from`, for the
+    /// server's counts only (`SdkReactionFrom`): where it was picked, sent as `?from=` when one of
+    /// `reactionSources`.
     package static func reaction(_ credentials: RequestCredentials, feedbackId: String, reaction: PinReactionKey,
-                                 on: Bool) -> APIRequest? {
+                                 on: Bool, from: String? = nil) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId) else { return nil }
-        return APIRequest(operationId: on ? "putSdkReaction" : "deleteSdkReaction", method: on ? .put : .delete,
-                          path: "/v1/sdk/feedback/\(id)/reactions/\(reaction.rawValue)", headers: pinsHeaders(credentials),
-                          body: nil, base: credentials.base)
+        var request = APIRequest(operationId: on ? "putSdkReaction" : "deleteSdkReaction", method: on ? .put : .delete,
+                                 path: "/v1/sdk/feedback/\(id)/reactions/\(reaction.rawValue)",
+                                 headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        request.query = reactionFromQuery(from)
+        return request
+    }
+
+    /// `?from=` for a reaction route: only a source the spec lists (`SdkReactionFrom`).
+    static func reactionFromQuery(_ from: String?) -> [APIRequest.QueryItem] {
+        guard let from, UsageEventSpec.reactionSources.contains(from) else { return [] }
+        return [APIRequest.QueryItem(name: "from", value: from)]
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/replies/{replyId}/reactions/{reaction}`
     /// (nil for a bad ID). The route takes emoji only: the reaction goes as its emoji,
     /// percent-encoded in the URL.
     package static func replyReaction(_ credentials: RequestCredentials, feedbackId: String, replyId: String,
-                                      reaction: PinReactionKey, on: Bool) -> APIRequest? {
+                                      reaction: PinReactionKey, on: Bool, from: String? = nil) -> APIRequest? {
         guard let id = validFeedbackId(feedbackId), let reply = validFeedbackId(replyId) else { return nil }
-        return APIRequest(operationId: on ? "putSdkReplyReaction" : "deleteSdkReplyReaction", method: on ? .put : .delete,
-                          path: "/v1/sdk/feedback/\(id)/replies/\(reply)/reactions/\(reaction.emoji)",
-                          headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        var request = APIRequest(operationId: on ? "putSdkReplyReaction" : "deleteSdkReplyReaction",
+                                 method: on ? .put : .delete,
+                                 path: "/v1/sdk/feedback/\(id)/replies/\(reply)/reactions/\(reaction.emoji)",
+                                 headers: pinsHeaders(credentials), body: nil, base: credentials.base)
+        request.query = reactionFromQuery(from)
+        return request
     }
 
     /// `PUT` (on) or `DELETE` (off) `/v1/sdk/feedback/{id}/upvote` (nil for a bad ID).

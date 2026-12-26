@@ -217,6 +217,11 @@ function setEnabled(enabled: boolean): void {
   callNative('setEnabled', (p) => p.setEnabled({ enabled }));
 }
 
+function setHoldsPrompts(held: boolean): void {
+  if (typeof held !== 'boolean') return debugWarn('setHoldsPrompts needs true or false; ignored.');
+  callNative('setHoldsPrompts', (p) => p.setHoldsPrompts({ held }));
+}
+
 function setTheme(theme: PintivTheme): void {
   const t = optionsOf(theme);
   const native: NativeTheme = {};
@@ -307,6 +312,12 @@ export interface PintivApi {
   setFloatingButtonEnabled(enabled: boolean): void;
   /** False turns pintiv off: feedback does nothing, the floating button hides, nothing saved is sent. */
   setEnabled(enabled: boolean): void;
+  /**
+   * True holds what pintiv shows on its own ("Is this fixed for you?", the where-to-find tip, the screenshot feedback
+   * prompt, the "saved feedback sent" pill) around a purchase or onboarding screen; false lets go. What the person opens still
+   * opens. False by default, for this launch only (never kept); it can be set before `configure`.
+   */
+  setHoldsPrompts(held: boolean): void;
   /** pintiv's colors, from the next open. */
   setTheme(theme: PintivTheme): void;
   /** The screens where pintiv never takes a screenshot (feedback there is text-only); replaces the list. */
@@ -337,6 +348,7 @@ export const Pintiv: PintivApi = {
   pointOut,
   setFloatingButtonEnabled,
   setEnabled,
+  setHoldsPrompts,
   setTheme,
   excludeScreens,
   setScreen,

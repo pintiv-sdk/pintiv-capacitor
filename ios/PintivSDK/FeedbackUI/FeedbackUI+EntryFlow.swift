@@ -94,6 +94,9 @@ protocol EntryCancellable: AnyObject {
 /// own windows (`EntryWindowPresenter`); tests give a fake.
 @MainActor
 protocol EntryPresenting: AnyObject {
+    /// A fresh config's Branding while the pick-a-screen pin waits: the pin (and its hint) take the
+    /// new colors at once. Nothing when no pin shows.
+    func restylePin(theme: PintivTheme, animated: Bool)
     /// Shows the chooser sheet; false when it can't (no foreground scene).
     func showChooser(_ content: ChooserContent, scene: UIWindowScene?, theme: PintivTheme,
                      onPick: @escaping @MainActor (Int) -> Void, onDismiss: @escaping @MainActor () -> Void) -> Bool
@@ -136,6 +139,10 @@ protocol EntryPresenting: AnyObject {
 }
 
 extension EntryPresenting {
+    func restylePin(theme: PintivTheme, animated: Bool) {}
+}
+
+extension EntryPresenting {
     /// Presenters without an entrance (the tests' fakes) show the pin at once.
     func showPin(position: PickScreenPosition, showsHint: Bool, entrance: PickScreenEntrance, theme: PintivTheme,
                  onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
@@ -148,7 +155,7 @@ extension EntryPresenting {
                  theme: PintivTheme, onTap: @escaping @MainActor () -> Void, onCancel: @escaping @MainActor () -> Void,
                  onMoved: @escaping @MainActor (PickScreenPosition) -> Void,
                  onTourTipDone: @escaping @MainActor () -> Void) -> Bool {
-        showPin(position: position, showsHint: hint == .navigate || hint == .scroll, entrance: entrance, theme: theme,
+        showPin(position: position, showsHint: hint == .navigate, entrance: entrance, theme: theme,
                 onTap: onTap, onCancel: onCancel, onMoved: onMoved)
     }
 
@@ -288,46 +295,6 @@ final class EntryCoordinator {
         }
         observeSceneDisconnect(scene)
         FloatingButtonController.shared.refresh()
-    }
-
-    /// A drag in pin mode left the frozen screen: "Go to the screen" opens (or, when
-    /// pin mode opened from its pin, comes back), the pin flying from `origin` (where the finger
-    /// lifted, in the screen's coordinate space; nil: it fades in), with the hint "1. Scroll or go
-    /// to the screen you want". `entry`: how the closing pin mode was opened. True when the pin shows.
-    @discardableResult
-    func leaveToScroll(from origin: CGRect?, scene: UIWindowScene?, entry: FeedbackEntry) -> Bool {
-        let entrance: PickScreenEntrance = origin.map { .flight(from: $0) } ?? .fadeIn
-        switch state {
-        case .pinFeedback:
-            pickScreen.feedbackClosed(sent: false)
-            pickScreen.leftToScroll = true
-            state = .pinWaiting
-            guard showPin(entrance: entrance) else {
-                presenter?.hidePin()
-                finish()
-                return false
-            }
-            return true
-        case .idle:
-            let presenter = presenterProvider()
-            presenter.usePinScene(scene)
-            self.presenter = presenter
-            flowEntry = entry
-            pickScreen = PickScreenState()
-            pickScreen.leftToScroll = true
-            pinPosition = positionStore().load() ?? .default
-            state = .pinWaiting
-            guard showPin(emitsShown: true, entrance: entrance) else {
-                PintivUILog.debug("leave to scroll: no foreground scene")
-                finish()
-                return false
-            }
-            observeSceneDisconnect(scene)
-            FloatingButtonController.shared.refresh()
-            return true
-        default:
-            return false
-        }
     }
 
     /// `open()` while the pin waits (in either mode): the same as tapping the pin, so the state
@@ -470,6 +437,12 @@ final class EntryCoordinator {
         finish()
     }
 
+    /// A fetched config changed what shows (`LiveConfig`): the waiting pin takes its Branding now,
+    /// like every other pin.
+    func freshConfig(animated: Bool) {
+        presenter?.restylePin(theme: brandedTheme(), animated: animated)
+    }
+
     /// The app's theme with the cached config's branding, from memory only.
     private func brandedTheme() -> PintivTheme {
         PintivBranding.apply(servicesProvider()?.features?.featuresSetup().branding ?? .none,
@@ -488,7 +461,7 @@ final class EntryCoordinator {
         let session = generation
         let tour = tour()
         let hint = pickScreen.hintKind(afterSendTip: tour.shouldShow(.afterSend))
-        let showsHint = hint == .navigate || hint == .scroll
+        let showsHint = hint == .navigate
         lastPinEntrance = entrance
         lastPinHint = hint
         let shown = presenter?.showPin(position: pinPosition, hint: hint, entrance: entrance,

@@ -170,18 +170,82 @@ extension PinAnchor {
         return size <= PinAnchor.maxEncodedBytes
     }
 
-    /// The anchor as it is sent: unchanged when the spec takes it; without `scroll` when only that
-    /// makes it too big; nil otherwise.
+    /// The anchor as it is sent, within the spec's `PinAnchor` rules (the server's `anchorSchema`):
+    /// nil when its target isn't an `AnchorPath` (`AnchorPathCheck`) or its offset isn't a number;
+    /// offsets kept within 0 to 1; `scroll` as `sendableScroll` makes it, and left out when only
+    /// it makes the anchor over 1 KB.
     package var sendable: PinAnchor? {
-        if isSendable { return self }
-        var trimmed = self
-        trimmed.scroll = nil
-        return trimmed.isSendable ? trimmed : nil
+        guard offsetX.isFinite, offsetY.isFinite, AnchorPathCheck.isValid(target) else { return nil }
+        var anchor = self
+        anchor.offsetX = min(max(offsetX, 0), 1)
+        anchor.offsetY = min(max(offsetY, 0), 1)
+        anchor.scroll = scroll.flatMap(Self.sendableScroll)
+        if anchor.isSendable { return anchor }
+        anchor.scroll = nil
+        return anchor.isSendable ? anchor : nil
+    }
+
+    /// The spec's largest scroll offset and content side.
+    static let maxScrollValue = 10_000_000.0
+
+    /// `scroll` as the spec takes it: nil when its container isn't an `AnchorPath`, a number isn't
+    /// finite, or the content has no size (a side not over 0: the server refuses it); offsets kept
+    /// within 0 to 10,000,000 (a negative one, as at rest under a navigation bar, is 0), sides at
+    /// least 0.01 (as the server rounds them).
+    package static func sendableScroll(_ scroll: Scroll) -> Scroll? {
+        let values = [scroll.offsetX, scroll.offsetY, scroll.contentWidth, scroll.contentHeight]
+        guard values.allSatisfy(\.isFinite), scroll.contentWidth > 0, scroll.contentHeight > 0,
+              AnchorPathCheck.isValid(scroll.container) else { return nil }
+        func within(_ value: Double, _ low: Double) -> Double { min(max(value, low), maxScrollValue) }
+        return Scroll(container: scroll.container, offsetX: within(scroll.offsetX, 0), offsetY: within(scroll.offsetY, 0),
+                      contentWidth: within(scroll.contentWidth, 0.01), contentHeight: within(scroll.contentHeight, 0.01))
+    }
+}
+
+/// The spec's `AnchorPath`: `/`-separated segments, at most 24; each starts with a letter or `_`,
+/// then up to 63 letters, digits, `_`, `.`, `:` or `-`, and may end in `[1234]`; never 7 digits in
+/// a row; at most 1,024 characters. The server's `anchorPathProblem` rules, checked on the device
+/// (as the Android SDK's `AnchorPaths.isValid`).
+package enum AnchorPathCheck {
+    @_optimize(size)
+    package static func isValid(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= 1024 else { return false }
+        var digitsInRow = 0
+        for scalar in scalars {
+            digitsInRow = ("0"..."9").contains(scalar) ? digitsInRow + 1 : 0
+            if digitsInRow >= 7 { return false }
+        }
+        let segments = value.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.count <= 24 else { return false }
+        return segments.allSatisfy { isSegment(Array($0.unicodeScalars)) }
+    }
+
+    @_optimize(size)
+    package static func isSegment(_ scalars: [Unicode.Scalar]) -> Bool {
+        var body = scalars[...]
+        if let open = scalars.lastIndex(of: "["), scalars.last == "]" {
+            let digits = scalars[(open + 1)..<(scalars.count - 1)]
+            guard (1...4).contains(digits.count), digits.allSatisfy({ ("0"..."9").contains($0) }) else { return false }
+            body = scalars[..<open]
+        }
+        guard let first = body.first, (1...64).contains(body.count),
+              ("a"..."z").contains(first) || ("A"..."Z").contains(first) || first == "_" else { return false }
+        return body.allSatisfy { scalar in
+            ("a"..."z").contains(scalar) || ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar) ||
+                scalar == "_" || scalar == "." || scalar == ":" || scalar == "-"
+        }
     }
 }
 
 extension PinSummary {
     package static let maxPreviewLength = 200
+    /// How long the server's preview is at most (the comment's first 140 code points): a preview
+    /// this long may have been cut.
+    package static let serverPreviewLength = 140
+
+    /// The preview may be only the start of the comment (it is as long as the server's cut).
+    package var previewMayBeCut: Bool { preview.unicodeScalars.count >= Self.serverPreviewLength }
     static let maxVersionLength = 64
     static let maxCount = 1_000_000
 
@@ -203,7 +267,17 @@ extension PinSummary {
                           anchor: PinAnchor.parse(object["anchor"]),
                           reactions: PinReaction.parseList(object["reactions"]),
                           editedAt: PinsJSON.date(object["editedAt"]),
-                          byline: PinByline.parse(object["byline"]))
+                          byline: PinByline.parse(object["byline"]),
+                          newReply: PinsJSON.bool(object["newReply"]) ?? false,
+                          fixed: PinsJSON.bool(object["fixed"]) ?? false,
+                          fixedIn: fixedIn(object),
+                          createdAt: PinsJSON.date(object["createdAt"]))
+    }
+
+    /// `fixedIn`, kept only while `fixed` is true (the server gives it only then).
+    static func fixedIn(_ object: [String: Any]) -> String? {
+        guard PinsJSON.bool(object["fixed"]) == true else { return nil }
+        return PinsJSON.string(object["fixedIn"], max: maxVersionLength)
     }
 }
 
@@ -287,12 +361,16 @@ extension PinReply {
         let refused = (object["imagesRefused"] as? [String: Any]).flatMap {
             PinsJSON.string($0["code"], max: maxRefusalCodeLength)
         }
-        return PinReply(id: id, author: PinAuthor.parse(object["author"]), text: text,
+        let author = PinAuthor.parse(object["author"])
+        return PinReply(id: id, author: author, text: text,
                         createdAt: PinsJSON.date(object["createdAt"]),
                         images: PinImage.parseList(object["images"], base: imageBase),
                         imagesRefused: refused, editedAt: PinsJSON.date(object["editedAt"]),
                         byline: PinByline.parse(object["byline"]),
-                        reactions: PinReaction.parseList(object["reactions"], byEmoji: true))
+                        reactions: PinReaction.parseList(object["reactions"]),
+                        isNew: PinsJSON.bool(object["isNew"]) ?? false,
+                        // The team's reply on a review pin only: its member's name and initials.
+                        teamByline: author == .team ? ReviewPinByline.parse(object["teamByline"]) : nil)
     }
 
     /// `POST /v1/sdk/feedback/{id}/replies`'s answer.
@@ -323,7 +401,9 @@ extension PinThread {
                          reactions: PinReaction.parseList(object["reactions"]),
                          images: PinImage.parseList(object["images"], base: imageBase),
                          editedAt: PinsJSON.date(object["editedAt"]),
-                         byline: PinByline.parse(object["byline"]))
+                         byline: PinByline.parse(object["byline"]),
+                         fixed: PinsJSON.bool(object["fixed"]) ?? false,
+                         fixedIn: PinSummary.fixedIn(object))
     }
 }
 
@@ -338,14 +418,16 @@ extension UpvoteState {
 }
 
 extension ReactionState {
-    /// The reaction routes' answer; nil without `upvotes` and `upvoted`, or without any valid
-    /// reaction.
+    /// The reaction routes' answer; nil without `upvotes` and `upvoted`, or without a
+    /// `reactions` list that is empty (an emoji call's answer once nothing is left) or holds a
+    /// valid reaction.
     package static func parse(_ data: Data) -> ReactionState? {
         guard let object = PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes),
               let upvotes = PinsJSON.integer(object["upvotes"], in: 0...PinSummary.maxCount),
-              let upvoted = PinsJSON.bool(object["upvoted"]) else { return nil }
-        let reactions = PinReaction.parseList(object["reactions"])
-        guard !reactions.isEmpty else { return nil }
+              let upvoted = PinsJSON.bool(object["upvoted"]),
+              let list = object["reactions"] as? [Any] else { return nil }
+        let reactions = PinReaction.parseList(list)
+        guard !reactions.isEmpty || list.isEmpty else { return nil }
         return ReactionState(reactions: reactions, upvotes: upvotes, upvoted: upvoted)
     }
 }
@@ -356,31 +438,40 @@ extension ReplyReactionState {
     package static func parse(_ data: Data) -> ReplyReactionState? {
         guard let object = PinsJSON.object(data, maxBytes: HTTPTransport.maxResponseBytes),
               object["reactions"] is [Any] else { return nil }
-        return ReplyReactionState(reactions: PinReaction.parseList(object["reactions"], byEmoji: true))
+        return ReplyReactionState(reactions: PinReaction.parseList(object["reactions"]))
     }
 }
 
 extension PinReaction {
-    /// The most entries read from an answer's `reactions` (the rest are ignored).
-    static let maxEntriesRead = 20
+    /// The most entries read from an answer's `reactions` (the rest are ignored): the spec's 20,
+    /// the different emoji a comment takes, 👍 among them, and one more for an older server,
+    /// which listed the feedback's upvotes as a 21st.
+    static let maxEntriesRead = 21
 
     /// `reactions` (`SdkReactions`): empty when missing, not a list or without a valid entry.
-    /// Otherwise all five, in the spec's order: unknown keys and repeats are dropped, and a
-    /// reaction the answer left out counts 0, not given. `byEmoji` (a reply's, whose entries
-    /// need not carry the old key): an entry without a known `reaction` is read by its `emoji`.
-    package static func parseList(_ value: Any?, byEmoji: Bool = false) -> [PinReaction] {
+    /// Otherwise the five in the spec's order (one the answer left out counts 0, not given), then
+    /// every other emoji given (`count` above 0 or the caller's), in the answer's order. An entry
+    /// is read by its old key (`reaction`), else by its `emoji` (exactly one emoji, at most 32
+    /// bytes); anything else and repeats are dropped.
+    package static func parseList(_ value: Any?) -> [PinReaction] {
         guard let list = value as? [Any] else { return [] }
         var found: [PinReactionKey: PinReaction] = [:]
+        var others: [PinReactionKey] = []
         for item in list.prefix(maxEntriesRead) {
             guard let object = item as? [String: Any],
-                  let key = (object["reaction"] as? String).flatMap(PinReactionKey.init(rawValue:))
-                    ?? (byEmoji ? (object["emoji"] as? String).flatMap(PinReactionKey.init(emoji:)) : nil),
+                  let key = (object["reaction"] as? String).flatMap(PinReactionKey.legacy(key:))
+                    ?? (object["emoji"] as? String).flatMap(PinReactionKey.init(emoji:)),
                   found[key] == nil else { continue }
-            found[key] = PinReaction(key: key, count: PinsJSON.integer(object["count"], in: 0...PinSummary.maxCount) ?? 0,
-                                     reacted: PinsJSON.bool(object["reacted"]) ?? false)
+            let reaction = PinReaction(key: key, count: PinsJSON.integer(object["count"], in: 0...PinSummary.maxCount) ?? 0,
+                                       reacted: PinsJSON.bool(object["reacted"]) ?? false)
+            if !key.isLegacy {
+                guard reaction.count > 0 || reaction.reacted else { continue }
+                others.append(key)
+            }
+            found[key] = reaction
         }
         guard !found.isEmpty else { return [] }
-        return PinReactionKey.allCases.map { found[$0] ?? PinReaction(key: $0) }
+        return PinReactionKey.allCases.map { found[$0] ?? PinReaction(key: $0) } + others.compactMap { found[$0] }
     }
 }
 

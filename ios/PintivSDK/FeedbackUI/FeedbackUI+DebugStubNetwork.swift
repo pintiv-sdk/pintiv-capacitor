@@ -70,6 +70,15 @@ extension Pintiv {
     ///   /v1/sdk/me/feedback/{id}/archive` archive and restore the person's own (archived pins
     ///   leave the list), and `GET /v1/sdk/me/feedback?archived=true` lists them after two
     ///   archived fixtures, each `listUntil` 90 days after its `archivedAt`.
+    /// - `answers=1` (with `pins=1`): the first fixture pin is the person's own with `newReply`
+    ///   (its thread's team reply `isNew`; fetching the thread marks it seen), the third (Fixed) is
+    ///   `fixed` with `fixedIn` `6.0.4` (its thread too), and four more pins sit at one spot so
+    ///   they group in a bubble.
+    /// - Answers and trust (with `pins=1`): the third fixture pin (Fixed) is `fixed`, in the
+    ///   version after the running app's (so its thread shows the update line); `fixedIn=6.0.4`
+    ///   sets that version, `fixedIn=none` leaves it out ("Fixed"). The second pin has two 🔥 (any
+    ///   emoji works on both reaction routes). With `ownPin=1`, the team's reply on the person's
+    ///   own pin is `isNew` (and the pin `newReply`) until its thread is first fetched.
     /// - `appUpdates=person@example.com`: the app identified the person (the stub network gets a
     ///   made-up identity token, never a real one) and the config's answer to a request with it
     ///   says their updates go to that email (`updates`, `via` `app`), so Updates starts on with
@@ -77,13 +86,31 @@ extension Pintiv {
     /// - `hiding=standard|secure_fields_only|none`: the config's `screenshotHiding` (Hide in
     ///   screenshots), sent as given, so an unknown value shows the SDK's fallback (`standard`);
     ///   absent: the field is left out.
+    /// - `fixAskLegacy=1` (with `fixAsk=1`): the ask leaves out the report's details, as an older
+    ///   server does, so the card reads My feedback for them.
+    /// - `fixAsk=1`: the config carries a due "Is this fixed for you?" (`fixAsk`) for My
+    ///   feedback's third fixture ("The timer digits blur during saccades.", fixed in the running
+    ///   app's version), until it is answered or shown in this run, as the server serves it;
+    ///   `POST /v1/sdk/fix-asks/{id}/shown` and `.../answer` are answered in memory (`200`; with
+    ///   `offline=1` they fail as with no network, so the answer waits on the device).
+    /// - `threadDelay=2` (with `pins=1`): seconds a pin's thread takes to answer (default 0.15, as
+    ///   every pins route), so the thread's first frame (the pin list's entry alone) can be seen.
+    /// - `anchoredPins=1` (with `pins=1`): each fixture pin is anchored to what the app's window
+    ///   shows at its spot when the screen's pins are first fetched (as a pin dropped there would
+    ///   be), so the pins move with the content when the app scrolls under pin mode; all five are on
+    ///   the running version, so all five show.
+    /// - `threadFails=N` (with `pins=1`): the first N thread loads answer `503` (a failed load shows
+    ///   nothing the first time; the next action tries again).
+    /// - `longComment=1` (with `pins=1`): the first fixture pin's comment is longer than the list's
+    ///   preview (which, as the server's, is the comment's first 140 code points, cut wherever that
+    ///   falls), so its thread opens on the cut preview.
     /// - `sandboxSamples=1`: the config's `sandboxSamples` is true (the stub's key is a sandbox
     ///   key), so pin mode shows the sandbox samples; `appName=<name>`: the config's `appName`
     ///   (absent: left out, so the app's display name signs the replies).
     ///
     /// With the pins routes answered (`pins=1`), each pin also has the five reactions
     /// (`PUT`/`DELETE .../reactions/{reaction}` toggle the caller's, kept per pin; `thumbs_up` is
-    /// the upvote), each reply takes the same five as emoji (`PUT`/`DELETE
+    /// an ordinary reaction, apart from the upvotes, as on the server), each reply takes the same five as emoji (`PUT`/`DELETE
     /// .../replies/{replyId}/reactions/{emoji}`, kept per reply; 👍 there is an ordinary
     /// reaction), and replies take `multipart/form-data` with up to 3 images, answered with links
     /// on `127.0.0.1` (never loaded from anywhere: nothing leaves the device). A submission's own
@@ -100,6 +127,13 @@ extension Pintiv {
     ///   reply on it (`POST /v1/sdk/feedback/{id}/replies` with the same build headers) is the
     ///   caller's own ("You") and is kept in memory, so the pin shows it when opened again; with
     ///   pins off (no `pins=1`), it is refused (`403` `feature_off`), as the server does today.
+    ///   The pin and each reply take the five reactions (`PUT`/`DELETE
+    ///   /v1/sdk/feedback/{id}/reactions/{reaction}` and `.../replies/{replyId}/reactions/{emoji}`,
+    ///   with the same build headers; the caller's kept in memory, answered as the ordinary list,
+    ///   no votes), refused with pins off as a reply is.
+    /// - `reviewTeamReply=1` (with `reviewPins=1`): the team answers each reply of the caller's
+    ///   ("Great, thanks for checking!", from "Alex K.", `AK`), shown the next time the review pins
+    ///   are asked for (the next time pin mode opens), as the server serves the team's replies.
     /// - `openRequests=Settings,Profile`: the screens the team asked this build's testers to open
     ///   (`reviewBuild.openRequests`), sent with `buildReview=1` only.
     ///
@@ -108,6 +142,8 @@ extension Pintiv {
     public static func useStubNetwork(_ script: String?) {
         PintivMain.run {
             guard let script else {
+                HTTPTransportDebugStub.transport = nil
+                FixAskCoordinator.shared.network = { NetworkBridge.network }
                 DebugThumbnails.isOn = false
                 PinImage.debugImageHost = nil
                 FeedbackSession.shared.resetServicesForDebug()
@@ -126,22 +162,25 @@ extension Pintiv {
             // the debug store kept for the stub's outbox.
             let outboxDirectory = OutboxStore.defaultDirectory()?.deletingLastPathComponent()
                 .appendingPathComponent("outbox-debug-stub", isDirectory: true)
-            let network = PintivNetwork(transport: { _ in StubTransport(script: stub) },
+            let transport = StubTransport(script: stub)
+            // The app's own network never reaches a pintiv host: its usage batches go to the stub, the rest fails.
+            HTTPTransportDebugStub.transport = transport
+            let network = PintivNetwork(transport: { _ in transport },
                                         secureStore: StubSecureStore(),
                                         outboxDirectory: outboxDirectory,
+                                        // Its kept draft, likewise, in a folder of its own.
+                                        draftDirectory: DraftFile.defaultDirectory()?.deletingLastPathComponent()
+                                            .appendingPathComponent("draft-debug-stub", isDirectory: true),
                                         // Its made-up configs' Branding is never kept as the app's.
-                                        keepsBranding: false)
+                                        keepsBranding: false,
+                                        // Its saved answers to "Is this fixed for you?", likewise.
+                                        fixAnswersDirectory: PintivNetwork.fixAnswersDirectory()?.deletingLastPathComponent()
+                                            .appendingPathComponent("fix-answers-debug-stub", isDirectory: true))
             network.setProjectKeyProvider { PintivStore.shared.read(\.projectKey) ?? "pk_test_stub" }
             network.setBuildKindProvider { NetworkBridge.currentBuildKind }
             network.setConfiguredBase(PintivStore.shared.read(\.apiHost).base)
-            network.setConfigObserver { [weak network] config, scope in
-                guard let network else { return }
-                BuildReviewRecorder.configFetched(config, scope: scope, network: network, buildKind: network.buildKind)
-            }
-            network.setEventSink { event in
-                guard let mapped = PintivEvent(event) else { return }
-                PintivMain.run { PintivStore.shared.emit(mapped) }
-            }
+            LiveConfig.observe(network)
+            network.setEventSink(withReason: NetworkBridge.eventSink)
             var policy = RetryPolicy()
             policy.maxRetries = 0
             network.retryPolicy = policy
@@ -171,6 +210,9 @@ extension Pintiv {
             if UserDefaults.standard.bool(forKey: "pintivDebugReviewAskClear") { ReviewAskStore.shared.clear() }
             OutboxCoordinator.shared.network = { network }
             OutboxCoordinator.shared.hasWaiting = { network.hasSavedReports }
+            FixAskCoordinator.shared.network = { network }
+            // The stub's person has sent feedback (My feedback's fixtures), so the ask is looked for.
+            if stub.fixAsk { network.reporterMarker.markSent() }
             StubConnectivity.shared.start(offline: stub.offline)
         }
     }
@@ -258,6 +300,11 @@ struct StubScript: Sendable {
     var ownPin = false
     /// `ownPin=2`: the person's own pin has no team reply (Edit shows).
     var ownPinOpen = false
+    /// `answers=1`: the reply dot, a fixed pin and a busy spot.
+    var answers = false
+    /// `fixedIn=6.0.4` (or `none`): the Fixed fixture pin's fix version (absent: the one after the
+    /// running app's, so its thread shows the update line).
+    var fixedIn: String?
     /// The config's `updates` email (`via` `app`), sent to a request with the identity token.
     var appUpdatesEmail: String?
     /// The config's `screenshotHiding`, sent as given (absent unless `hiding=` is given; the SDK
@@ -266,16 +313,32 @@ struct StubScript: Sendable {
     /// `sandboxSamples=1` and `appName=…`: the sandbox samples.
     var sandboxSamples = false
     var appName: String?
+    /// `fixAsk=1`: a due "Is this fixed for you?" in the config, its routes answered in memory.
+    var fixAsk = false
+    /// `fixAskLegacy=1`: the ask without the report's details (an older server).
+    var fixAskLegacy = false
     /// `buildReview=1`: App Review on, its routes answered in memory.
     var buildReview = false
     /// `reviewPins=1`: App Review's review pins answered in memory.
     var reviewPins = false
+    /// `reviewTeamReply=1`: the team answers the caller's replies on the review pin.
+    var reviewTeamReply = false
     /// `openRequests=`: the screens the team asked testers to open.
     var openRequests: [String] = []
     /// `keepSent=1`: each accepted submission's screenshot (already masked) and its screen name are
     /// written to the app's Caches folder, `pintiv-debug-sent/`, so a sample's simulator test can
-    /// check what left the device. Debug builds with the stub only.
+    /// check what left the device; with the headers it and the last events batch went with (the
+    /// `User-Agent` among them), and the events batch answered as the server does. Debug builds with
+    /// the stub only.
     var keepSent = false
+    /// `threadDelay=`: seconds a pin's thread takes (nil: as every pins route).
+    var threadDelay: TimeInterval?
+    /// `threadFails=N`: the first N thread loads answer `503`.
+    var threadFails = 0
+    /// `longComment=1`: the first fixture pin's comment is longer than the preview.
+    var longComment = false
+    /// `anchoredPins=1`: the fixture pins are anchored to what shows at their spot.
+    var anchoredPins = false
 
     init(_ text: String) {
         for pair in text.split(separator: ";") {
@@ -351,11 +414,27 @@ struct StubScript: Sendable {
                 tourText = parts[1].isEmpty ? nil : String(parts[1].prefix(200))
             case "names":
                 names = parts[1] == "1"
+            case "threadDelay":
+                if let seconds = TimeInterval(parts[1]), seconds.isFinite { threadDelay = min(30, max(0, seconds)) }
+            case "threadFails":
+                threadFails = min(10, max(0, Int(parts[1]) ?? 0))
+            case "longComment":
+                longComment = parts[1] == "1"
+            case "anchoredPins":
+                anchoredPins = parts[1] == "1"
             case "ownPin":
                 ownPin = parts[1] == "1" || parts[1] == "2"
                 ownPinOpen = parts[1] == "2"
+            case "answers":
+                answers = parts[1] == "1"
+            case "fixedIn":
+                fixedIn = parts[1].isEmpty ? nil : String(parts[1].prefix(64))
             case "appUpdates":
                 appUpdatesEmail = parts[1].isEmpty ? nil : String(parts[1].prefix(320))
+            case "fixAskLegacy":
+                fixAskLegacy = parts[1] == "1"
+            case "fixAsk":
+                fixAsk = parts[1] == "1"
             case "sandboxSamples":
                 sandboxSamples = parts[1] == "1"
             case "appName":
@@ -366,6 +445,8 @@ struct StubScript: Sendable {
                 buildReview = parts[1] == "1"
             case "reviewPins":
                 reviewPins = parts[1] == "1"
+            case "reviewTeamReply":
+                reviewTeamReply = parts[1] == "1"
             case "openRequests":
                 openRequests = parts[1].split(separator: ",").map(String.init).filter(BuildReviewKey.isValid).prefix(10)
                     .map { $0 }
@@ -386,19 +467,24 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
     private let script: StubScript
     private let lock = NSLock()
     private var submissionCount = 0
+    /// Thread loads answered so far (`threadFails`).
+    private var threadLoads = 0
     private var idempotencyKeys: [String] = []
     private let pinsStub: StubPins
     private let featuresStub: StubFeatures
     private let buildReviewStub = StubBuildReview()
     private let reviewPinsStub = StubReviewPins()
+    private let fixAskStub: StubFixAsks
 
     init(script: StubScript) {
         self.script = script
         let archive = StubArchive()
         let pinsStub = StubPins(names: script.names, ownPin: script.ownPin, ownPinOpen: script.ownPinOpen,
-                                archive: archive)
+                                archive: archive, answers: script.answers, fixedIn: script.fixedIn,
+                                longComment: script.longComment, anchored: script.anchoredPins)
         self.pinsStub = pinsStub
         archive.preview = { [weak pinsStub] id in pinsStub?.ownPreview(id) }
+        fixAskStub = StubFixAsks(legacy: script.fixAskLegacy)
         featuresStub = StubFeatures(similarFails: script.similarFails, myFeedbackOff: script.myFeedbackOff,
                                     myFeedbackExtras: script.myFeedbackExtras, archive: archive)
     }
@@ -440,6 +526,7 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             config["pinsBrowse"] = ["builds": script.pinsBrowse, "testers": script.pinsBrowse]
             if let hiding = script.screenshotHiding { config["screenshotHiding"] = hiding }
             config["sandboxSamples"] = script.sandboxSamples
+            if script.fixAsk, let ask = fixAskStub.due() { config["fixAsk"] = ask }
             if let appName = script.appName { config["appName"] = appName }
             // As the server: capture only for a tester build named in full.
             let namesTesterBuild = ["debug", "testflight", "internal"].contains(request.headers[BuildKind.headerName] ?? "")
@@ -468,6 +555,10 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
             return .success(buildReviewStub.answer(request))
+        case (.post, let path) where script.fixAsk && path.hasPrefix("/v1/sdk/fix-asks/"):
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if StubConnectivity.shared.isOffline { return .failure(.network) }
+            return .success(fixAskStub.answer(request))
         case (.post, "/v1/submissions") where StubConnectivity.shared.isOffline,
              (_, _) where StubConnectivity.shared.isOffline && StubFeatures.handles(request):
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -490,10 +581,27 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 300_000_000)
             // As the server today: a reply on someone else's item needs pins (or similar) on.
             guard script.pins || script.features["similar"] != nil else { return .success(StubPins.featureOff) }
-            return .success(reviewPinsStub.reply(request))
-        case (_, let path) where script.pins && (path == "/v1/sdk/pins" || path.hasPrefix("/v1/sdk/feedback/")):
+            return .success(reviewPinsStub.reply(request, teamAnswers: script.reviewTeamReply))
+        case (_, let path) where script.buildReview && script.reviewPins && reviewPinsStub.isReaction(path):
             try? await Task.sleep(nanoseconds: 150_000_000)
+            // As a reply: someone else's item needs pins (or similar) on.
+            guard script.pins || script.features["similar"] != nil else { return .success(StubPins.featureOff) }
+            return .success(reviewPinsStub.react(request))
+        case (_, let path) where script.pins && (path == "/v1/sdk/pins" || path.hasPrefix("/v1/sdk/feedback/")):
+            let isThread = request.method == .get && path.hasSuffix("/thread")
+            let seconds = isThread ? (script.threadDelay ?? 0.15) : 0.15
+            try? await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
             if script.pinsOff { return .success(StubPins.featureOff) }
+            if isThread {
+                let fails: Bool = lock.pintivLocked {
+                    threadLoads += 1
+                    return threadLoads <= script.threadFails
+                }
+                if fails {
+                    return .success(HTTPResponse(status: 503, headers: json,
+                                                 body: Data(#"{"error":{"code":"internal","message":"stub"}}"#.utf8)))
+                }
+            }
             return .success(pinsStub.answer(request))
         case (.post, "/v1/submissions"):
             let status: Int = lock.pintivLocked {
@@ -502,11 +610,18 @@ final class StubTransport: HTTPTransporting, @unchecked Sendable {
                 if let key = request.headers["Idempotency-Key"] { idempotencyKeys.append(key) }
                 return script.submissions[max(0, index)]
             }
-            if script.delay > 0 { try? await Task.sleep(nanoseconds: UInt64(script.delay * 1_000_000_000)) }
-            if script.pins, (200..<300).contains(status) { pinsStub.remember(request) }
+            if script.delay > 0 { try? await Task.sleep(nanoseconds: PintivNumber.nanoseconds(script.delay)) }
+            // As the server: the submission's ID is its pin's (a just-sent pin opens its thread by it).
+            let pinId = script.pins && (200..<300).contains(status) ? pinsStub.remember(request) : nil
             if script.keepSent, (200..<300).contains(status) { StubSentSubmissions.keep(request) }
-            let body = (200..<300).contains(status) ? #"{"id":"sub_stub"}"# : #"{"error":{"code":"internal","message":"stub"}}"#
+            let body = (200..<300).contains(status) ? #"{"id":"\#(pinId ?? "sub_stub")"}"#
+                : #"{"error":{"code":"internal","message":"stub"}}"#
             return .success(HTTPResponse(status: status, headers: json, body: Data(body.utf8)))
+        case (.post, "/v1/sdk/events") where script.keepSent:
+            // As the server: every event accepted. The batch's headers are kept.
+            let accepted = StubSentSubmissions.keepEvents(request)
+            return .success(HTTPResponse(status: 202, headers: json,
+                                         body: Data(#"{"accepted":\#(accepted),"dropped":0}"#.utf8)))
         case (.post, "/v1/auth/email/start"):
             try? await Task.sleep(nanoseconds: 300_000_000)
             return .success(HTTPResponse(status: 202, headers: json, body: Data(#"{"status":"sent"}"#.utf8)))
@@ -531,20 +646,33 @@ final class StubSecureStore: SecureStoring, @unchecked Sendable {
     private let memory = InMemorySecureStoreForDebug()
     private static let defaultsKey = "pintivDebugStubOutboxKey"
 
+    /// The defaults are written on this queue, never on the caller's thread: the network calls
+    /// the secure store holding a lock of its own, and a write runs the app's observers of the
+    /// defaults. Reads wait for the writes queued before them.
+    private static let queue: DispatchQueue = {
+        let queue = DispatchQueue(label: "pintiv.debug-stub-secure-store", qos: .utility)
+        queue.setSpecific(key: onQueue, value: true)
+        return queue
+    }()
+    /// Set on `queue`: an app observer run by one of its writes may read again from there.
+    private static let onQueue = DispatchSpecificKey<Bool>()
+
     func read(account: String) -> String? {
-        account == PintivNetwork.outboxKeyAccountForDebug
-            ? UserDefaults.standard.string(forKey: Self.defaultsKey) : memory.read(account: account)
+        guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.read(account: account) }
+        let read = { UserDefaults.standard.string(forKey: Self.defaultsKey) }
+        // Already on the queue (an observer of a write it made): read at once, never wait for itself.
+        return DispatchQueue.getSpecific(key: Self.onQueue) == true ? read() : Self.queue.sync(execute: read)
     }
 
     func write(_ value: String, account: String) -> Bool {
         guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.write(value, account: account) }
-        UserDefaults.standard.set(value, forKey: Self.defaultsKey)
+        Self.queue.async { UserDefaults.standard.set(value, forKey: Self.defaultsKey) }
         return true
     }
 
     func delete(account: String) -> Bool {
         guard account == PintivNetwork.outboxKeyAccountForDebug else { return memory.delete(account: account) }
-        UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+        Self.queue.async { UserDefaults.standard.removeObject(forKey: Self.defaultsKey) }
         return true
     }
 
@@ -596,11 +724,18 @@ final class StubPins: @unchecked Sendable {
         var identifiedName: String? = nil
         var anchor: PinAnchor?
         var replies: [PinReply]
-        /// The other reactions' counts (`thumbs_up` is `upvotes`), and the caller's own.
+        /// The reactions' counts (`thumbs_up` among them, apart from `upvotes`), and the caller's own.
         var reactionCounts: [PinReactionKey: Int] = [:]
         var reacted: Set<PinReactionKey> = []
         /// The comment's own images (a submission's `image` parts), as links on the stub's host.
         var images: [PinImage] = []
+        /// `answers=1`: the team replied since the person last opened it (cleared by the thread's fetch).
+        var newReply = false
+        /// `answers=1`: the status is the project's fixed one, shipped in `fixedIn`.
+        var fixed = false
+        var fixedIn: String?
+        /// The team's replies the person hasn't seen (`isNew` on the next thread answer only).
+        var unseenReplyIds: Set<String> = []
     }
 
     static let statuses: [[String: Any]] = [
@@ -619,6 +754,8 @@ final class StubPins: @unchecked Sendable {
     private var screenOrder: [String] = []
     private var mineOrder: [String] = []
     private var rememberedKeys: Set<String> = []
+    /// Each remembered submission's pin, by its key (a resend under it answers the same ID).
+    private var rememberedIds: [String: String] = [:]
     private let now: () -> Date
     private let currentVersion: String
     /// `names=1`: the fixtures' comments are by someone the app identified.
@@ -632,10 +769,30 @@ final class StubPins: @unchecked Sendable {
     private let ownPinOpen: Bool
     /// The person's archive: their archived pins are left out of the list.
     private let archive: StubArchive?
+    /// `answers=1`: the answers-and-trust fixtures (`answersFixtures`).
+    private let answers: Bool
+    /// `fixedIn=`: the Fixed fixture's version (`none`: none); nil: the one after the running app's.
+    private let fixedInScript: String?
+    /// `longComment=1`: the first fixture's comment is longer than the list's preview.
+    private let longComment: Bool
+    /// `anchoredPins=1`: the fixtures are anchored to what the app shows at their spot.
+    private let anchored: Bool
+    /// The anchors read for each new screen's fixtures (`anchoredPins=1`), with the lock held.
+    private var pendingAnchors: [String: [PinAnchor?]] = [:]
+    /// The fixture pins' spots (0 to 1 of the screen).
+    static let fixtureSpots: [(Double, Double)] = [(0.26, 0.22), (0.72, 0.34), (0.42, 0.56), (0.78, 0.71), (0.50, 0.93)]
+    /// The first fixture's comment with `longComment=1`: its first 140 code points end mid-word.
+    static let longFixtureComment = "Hidden answers should stay hidden until I tap them. So when choosing to reveal it "
+        + "unlocks the whole set at once, which spoils the next thirteen questions before I get to them."
 
     init(now: @escaping () -> Date = Date.init,
          currentVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0",
-         names: Bool = false, ownPin: Bool = false, ownPinOpen: Bool = false, archive: StubArchive? = nil) {
+         names: Bool = false, ownPin: Bool = false, ownPinOpen: Bool = false, archive: StubArchive? = nil,
+         answers: Bool = false, fixedIn: String? = nil, longComment: Bool = false, anchored: Bool = false) {
+        self.longComment = longComment
+        self.anchored = anchored
+        self.answers = answers
+        self.fixedInScript = fixedIn
         self.names = names
         self.ownPin = ownPin
         self.ownPinOpen = ownPinOpen
@@ -652,12 +809,21 @@ final class StubPins: @unchecked Sendable {
         case (.get, 3) where request.path == "/v1/sdk/pins":
             return list(request.query)
         case (.get, 5) where parts[4] == "thread":
-            return lock.pintivLocked { pinLocked(parts[3]) }.map { Self.ok(threadJSON($0)) } ?? Self.notFound
+            // The thread's answer marks the team's unseen replies New, then they are seen, as the
+            // server does (this answer still says New).
+            return lock.pintivLocked { () -> [String: Any]? in
+                guard let pin = pinLocked(parts[3]) else { return nil }
+                if pin.newReply || !pin.unseenReplyIds.isEmpty {
+                    _ = updateLocked(pin.id) { Self.markSeen(&$0); $0.unseenReplyIds = [] }
+                }
+                return threadJSON(pin)
+            }.map { Self.ok($0) } ?? Self.notFound
         case (.post, 5) where parts[4] == "replies":
             return reply(id: parts[3], request: request)
         case (.put, 5) where parts[4] == "upvote", (.delete, 5) where parts[4] == "upvote":
             return upvote(id: parts[3], on: request.method == .put)
         case (.put, 6) where parts[4] == "reactions", (.delete, 6) where parts[4] == "reactions":
+            // An old key or any one emoji, as the server.
             guard let key = PinReactionKey(rawValue: parts[5]) else { return Self.badRequest }
             return react(id: parts[3], key: key, on: request.method == .put)
         case (.delete, 4):
@@ -676,16 +842,38 @@ final class StubPins: @unchecked Sendable {
         }
     }
 
+    /// A `since` date-time, with or without milliseconds.
+    private static func sinceDate(_ text: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: text) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: text)
+    }
+
     private func list(_ query: [APIRequest.QueryItem]) -> HTTPResponse {
         func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
         func values(_ name: String) -> Set<String> {
             Set((value(name) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty })
         }
         guard let screen = value("screen"), !screen.isEmpty else { return Self.badRequest }
+        // `anchoredPins=1`: read from the app's window before the lock is taken (on the main thread).
+        let anchors = anchored && lock.pintivLocked({ screens[screen] == nil })
+            ? Self.fixtureSpots.map { Self.liveAnchor(x: $0.0, y: $0.1) } : nil
+        if let anchors { lock.pintivLocked { pendingAnchors[screen] = anchors } }
         let mineOnly = value("scope") == "mine"
         let versions = values("versions"), statuses = values("status"), types = values("type")
-        let maxAge: TimeInterval? = value("since") == "7d" ? 7 * 86_400 : value("since") == "30d" ? 30 * 86_400 : nil
         let current = now()
+        // As the server: a date-time (what this SDK sends), or the words `all`, `7d` and `30d`
+        // (what SDK 0.7.0 and earlier send); anything else is refused.
+        var since: Date?
+        if let raw = value("since"), raw != "all" {
+            let days = ["7d": 7.0, "30d": 30.0][raw]
+            guard let start = days.map({ current.addingTimeInterval(-$0 * 86_400) }) ?? Self.sinceDate(raw) else {
+                return Self.badRequest
+            }
+            since = start
+        }
         let (all, shown): ([Pin], [Pin]) = lock.pintivLocked {
             let pins = pinsLocked(screen: screen)
             let shown = pins.filter { pin in
@@ -694,7 +882,7 @@ final class StubPins: @unchecked Sendable {
                     && (versions.isEmpty || versions.contains(pin.version))
                     && (statuses.isEmpty || pin.statusId.map(statuses.contains) == true)
                     && (types.isEmpty || pin.type.map { types.contains($0.rawValue) } == true)
-                    && (maxAge.map { current.timeIntervalSince(pin.createdAt) <= $0 } ?? true)
+                    && (since.map { pin.createdAt >= $0 } ?? true)
             }
             return (pins, shown)
         }
@@ -749,17 +937,12 @@ final class StubPins: @unchecked Sendable {
         return Self.ok(["upvotes": state.upvotes, "upvoted": state.upvoted])
     }
 
-    /// A reaction on or off (idempotent); `thumbs_up` is the upvote.
+    /// A reaction on or off (idempotent); `thumbs_up` is an ordinary reaction, never the upvote.
     private func react(id: String, key: PinReactionKey, on: Bool) -> HTTPResponse {
         let pin: Pin? = lock.pintivLocked {
             var changed: Pin?
             _ = updateLocked(id) { pin in
-                if key == .thumbsUp {
-                    if pin.upvoted != on {
-                        pin.upvoted = on
-                        pin.upvotes = max(0, pin.upvotes + (on ? 1 : -1))
-                    }
-                } else if pin.reacted.contains(key) != on {
+                if pin.reacted.contains(key) != on {
                     if on { pin.reacted.insert(key) } else { pin.reacted.remove(key) }
                     pin.reactionCounts[key] = max(0, (pin.reactionCounts[key] ?? 0) + (on ? 1 : -1))
                 }
@@ -779,6 +962,8 @@ final class StubPins: @unchecked Sendable {
                 guard let index = pin.replies.firstIndex(where: { $0.id == replyId }) else { return }
                 var reactions = pin.replies[index].reactions
                 if reactions.isEmpty { reactions = PinReactionKey.allCases.map { PinReaction(key: $0) } }
+                // Any other emoji, as the server takes it.
+                if on, !reactions.contains(where: { $0.key == key }) { reactions.append(PinReaction(key: key)) }
                 if let at = reactions.firstIndex(where: { $0.key == key }), reactions[at].reacted != on {
                     reactions[at].reacted = on
                     reactions[at].count = max(0, reactions[at].count + (on ? 1 : -1))
@@ -862,8 +1047,9 @@ final class StubPins: @unchecked Sendable {
     /// Keeps a submission sent with a pin as one of `mine` on its screen (once per idempotency key).
     /// Its `image` parts (up to 3, any other part ignored) come back on its thread; `type` may be
     /// missing or null.
-    func remember(_ request: APIRequest) {
-        guard let boundary = Self.boundary(request), let body = request.body else { return }
+    @discardableResult
+    func remember(_ request: APIRequest) -> String? {
+        guard let boundary = Self.boundary(request), let body = request.body else { return nil }
         let parts = Multipart.parse(body, boundary: boundary)
         let images = parts.filter { $0.name == "image" && ImageSignature.contentType(of: $0.data) != nil }
             .prefix(APIRequests.maxImages).map { Self.image(for: $0.data) }
@@ -871,12 +1057,12 @@ final class StubPins: @unchecked Sendable {
               let meta = (try? JSONSerialization.jsonObject(with: metaPart.data)) as? [String: Any],
               let annotation = meta["annotation"] as? [String: Any],
               let x = (annotation["x"] as? NSNumber)?.doubleValue, let y = (annotation["y"] as? NSNumber)?.doubleValue,
-              let screen = meta["screenId"] as? String, !screen.isEmpty else { return }
+              let screen = meta["screenId"] as? String, !screen.isEmpty else { return nil }
         let key = request.headers["Idempotency-Key"] ?? UUID().uuidString
         let comment = DeviceInfo.prefix(meta["comment"] as? String ?? "", scalars: 5000)
         let version = (meta["appVersion"] as? String).map { String($0.prefix(64)) } ?? currentVersion
-        lock.pintivLocked {
-            guard !rememberedKeys.contains(key) else { return }
+        return lock.pintivLocked { () -> String? in
+            guard !rememberedKeys.contains(key) else { return rememberedIds[key] }
             rememberedKeys.insert(key)
             var pins = pinsLocked(screen: screen)
             let pin = Pin(id: UUID().uuidString.lowercased(), screen: screen, number: (pins.map(\.number).max() ?? 0) + 1,
@@ -887,10 +1073,13 @@ final class StubPins: @unchecked Sendable {
             pins.append(pin)
             screens[screen] = pins
             mineOrder.append(pin.id)
+            rememberedIds[key] = pin.id
             if mineOrder.count > Self.maxMine {
                 let dropped = mineOrder.removeFirst()
                 for (name, list) in screens { screens[name] = list.filter { $0.id != dropped } }
+                rememberedIds = rememberedIds.filter { $0.value != dropped }
             }
+            return pin.id
         }
     }
 
@@ -898,7 +1087,7 @@ final class StubPins: @unchecked Sendable {
 
     private func pinsLocked(screen: String) -> [Pin] {
         if let pins = screens[screen] { return pins }
-        let pins = fixtures(screen: screen)
+        let pins = answers ? answersFixtures(screen: screen, fixtures(screen: screen)) : fixtures(screen: screen)
         screens[screen] = pins
         screenOrder.append(screen)
         if screenOrder.count > Self.maxScreens {
@@ -948,7 +1137,9 @@ final class StubPins: @unchecked Sendable {
 
     private func fixtures(screen: String) -> [Pin] {
         let older = Self.olderVersions(than: currentVersion)
-        let versions = [currentVersion, currentVersion] + older + Array(repeating: older.last ?? currentVersion, count: 3)
+        // `anchoredPins=1` (the scroll's evidence): every fixture on the running version, so all five show.
+        let versions = anchored ? Array(repeating: currentVersion, count: 5)
+            : [currentVersion, currentVersion] + older + Array(repeating: older.last ?? currentVersion, count: 3)
         let day: TimeInterval = 86_400
         let current = now()
         let samples: [(Double, Double, String, FeedbackType, Double, Int, String)] = [
@@ -958,8 +1149,9 @@ final class StubPins: @unchecked Sendable {
             (0.78, 0.71, "open", .idea, 45, 0, "A short hint here would make the next step clearer."),
             (0.50, 0.93, "planned", .problem, 100, 2, "The spacing at the bottom of the screen looks uneven."),
         ]
-        return samples.enumerated().map { index, sample in
-            let (x, y, status, type, age, upvotes, comment) = sample
+        return withAnswers(samples.enumerated().map { index, sample in
+            let (x, y, status, type, age, upvotes, fixtureComment) = sample
+            let comment = longComment && index == 0 ? Self.longFixtureComment : fixtureComment
             var replies: [PinReply] = []
             if index % 2 == 0 {
                 replies.append(PinReply(id: Self.fixtureId(screen: screen, index: 100 + index), author: .tester,
@@ -989,9 +1181,24 @@ final class StubPins: @unchecked Sendable {
             return Pin(id: Self.fixtureId(screen: screen, index: index + 1), screen: screen, number: index + 1, x: x, y: y,
                        statusId: status, type: type, version: versions[index], createdAt: current.addingTimeInterval(-age * day),
                        mine: own, upvotes: upvotes, upvoted: false, comment: comment, author: own ? .you : .tester,
-                       identifiedName: names ? Self.identifiedName : nil, anchor: nil,
+                       identifiedName: names ? Self.identifiedName : nil, anchor: anchored ? pendingAnchors[screen].flatMap { $0.indices.contains(index) ? $0[index] : nil } : nil,
                        replies: replies, reactionCounts: [.eyes: index % 3, .heart: (index + 1) % 4, .tada: index == 1 ? 2 : 0])
+        })
+    }
+
+    /// The anchor a pin dropped at `x`, `y` (0 to 1) of the app's window would get now (`anchoredPins=1`).
+    /// Read on the main thread (the stub answers off it).
+    private static func liveAnchor(x: Double, y: Double) -> PinAnchor? {
+        let work = { () -> PinAnchor? in
+            MainActor.assumeIsolated {
+                let windows = PintivCapture.preferredScene()?.windows ?? []
+                guard let window = windows.first(where: {
+                    !($0 is PintivOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal && !$0.pintivExcludedFromCapture
+                }) else { return nil }
+                return PinAnchorCapture.capture(atNormalized: CGPoint(x: x, y: y), in: window)
+            }
         }
+        return Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
     }
 
     // MARK: JSON
@@ -1007,10 +1214,15 @@ final class StubPins: @unchecked Sendable {
             "id": pin.id, "number": pin.number, "x": pin.x, "y": pin.y,
             "statusId": pin.statusId ?? NSNull(), "type": pin.type?.rawValue ?? NSNull(), "version": pin.version,
             "upvotes": pin.upvotes, "replies": pin.replies.count, "mine": pin.mine, "upvoted": pin.upvoted,
-            "preview": DeviceInfo.prefix(pin.comment, scalars: PinSummary.maxPreviewLength),
+            // As the server: the comment's first 140 code points, cut wherever that falls.
+            "preview": DeviceInfo.prefix(pin.comment, scalars: PinSummary.serverPreviewLength),
             "reactions": reactionsJSON(pin), "editedAt": NSNull(), "byline": Self.bylineJSON(pin),
+            "createdAt": Self.dates.string(from: pin.createdAt),
         ]
         if let anchor = pin.anchor { object["anchor"] = anchor.jsonObject() }
+        object.merge(Self.answersJSON(pin)) { _, new in new }
+        Self.addAnswers(pin, summary: &object)
+        if pin.mine, !pin.unseenReplyIds.isEmpty { object["newReply"] = true }
         return object
     }
 
@@ -1039,9 +1251,47 @@ final class StubPins: @unchecked Sendable {
             "reactions": reactionsJSON(pin), "editedAt": NSNull(),
             "replies": pin.replies.map(replyJSON), "byline": Self.bylineJSON(pin),
         ]
+        Self.addAnswers(pin, thread: &object)
         // Images reach their author only.
         if pin.author == .you { object["images"] = pin.images.map(Self.imageJSON) }
+        object.merge(Self.answersJSON(pin)) { _, new in new }
+        object["replies"] = pin.replies.map { reply -> [String: Any] in
+            var json = replyJSON(reply)
+            if pin.mine, pin.unseenReplyIds.contains(reply.id) { json["isNew"] = true }
+            return json
+        }
         return object
+    }
+
+    // MARK: Answers and trust
+
+    /// `fixed` and `fixedIn` (the latter only while fixed), as the server sends them.
+    private static func answersJSON(_ pin: Pin) -> [String: Any] {
+        ["fixed": pin.fixed, "fixedIn": pin.fixed ? (pin.fixedIn ?? NSNull()) as Any : NSNull()]
+    }
+
+    /// The fixtures' answers: the third pin (Fixed) is fixed in the version after the running
+    /// one (`fixedIn` in the script: that version, or `none` for none), the second carries two 🔥
+    /// (any emoji), and the person's own pin (`ownPin=1`) has the team's reply unseen (New once).
+    private func withAnswers(_ pins: [Pin]) -> [Pin] {
+        pins.enumerated().map { index, pin in
+            var pin = pin
+            if index == 2 {
+                pin.fixed = true
+                pin.fixedIn = fixedInScript.map { $0 == "none" ? nil : $0 } ?? Self.nextVersion(after: currentVersion)
+            }
+            if index == 1 { pin.reactionCounts[QuickReactions.fire] = 2 }
+            if pin.mine { pin.unseenReplyIds = Set(pin.replies.filter { $0.author == .team }.map(\.id)) }
+            return pin
+        }
+    }
+
+    /// The version after `version` (`6.0.3` → `6.0.4`; one without numbers → `99.0`).
+    static func nextVersion(after version: String) -> String {
+        var parts = version.split(separator: ".").compactMap { Int($0) }
+        guard !parts.isEmpty, parts.count == version.split(separator: ".").count else { return "99.0" }
+        parts[parts.count - 1] += 1
+        return parts.map(String.init).joined(separator: ".")
     }
 
     private func replyJSON(_ reply: PinReply) -> [String: Any] {
@@ -1049,16 +1299,22 @@ final class StubPins: @unchecked Sendable {
                                      "createdAt": Self.dates.string(from: reply.createdAt ?? now()), "editedAt": NSNull(),
                                      "byline": Self.bylineJSON(reply.author, reply: true),
                                      "reactions": Self.replyReactionsJSON(reply)]
+        if reply.isNew { object["isNew"] = true }
         if reply.author == .you { object["images"] = reply.images.map(Self.imageJSON) }
         return object
     }
 
-    /// The five reactions, in the spec's order; `thumbs_up` is the upvote.
+    /// The five reactions, in the spec's order (`thumbs_up` an ordinary one), then any other emoji
+    /// given, by emoji (sorted, so the answer is stable).
     private func reactionsJSON(_ pin: Pin) -> [[String: Any]] {
-        PinReactionKey.allCases.map { key in
-            let count = key == .thumbsUp ? pin.upvotes : pin.reactionCounts[key] ?? 0
-            let reacted = key == .thumbsUp ? pin.upvoted : pin.reacted.contains(key)
+        let five: [[String: Any]] = PinReactionKey.allCases.map { key in
+            let count = pin.reactionCounts[key] ?? 0
+            let reacted = pin.reacted.contains(key)
             return ["reaction": key.rawValue, "emoji": key.emoji, "count": count, "reacted": reacted]
+        }
+        let others = pin.reactionCounts.filter { !$0.key.isLegacy && $0.value > 0 }.keys.sorted { $0.emoji < $1.emoji }
+        return five + others.map { key in
+            ["emoji": key.emoji, "count": pin.reactionCounts[key] ?? 0, "reacted": pin.reacted.contains(key)]
         }
     }
 
@@ -1122,16 +1378,135 @@ final class StubPins: @unchecked Sendable {
     private static let badRequest = HTTPResponse(status: 400, headers: json,
                                                  body: Data(#"{"error":{"code":"invalid_request","message":"stub"}}"#.utf8))
 }
+
+// MARK: Answers and trust (`answers=1`)
+
+extension StubPins {
+    /// The version the fixed fixture shipped in.
+    static let answersFixedIn = "6.0.4"
+    /// Where the busy spot's four pins sit (they overlap at any phone size), and how far apart.
+    static let answersBusySpot = (x: 0.22, y: 0.70, step: 0.012)
+
+    /// `answers=1`: the first fixture is the person's own with a new team reply (the dot; its
+    /// thread's team reply `isNew`), the third (Fixed) is `fixed` in 6.0.4, and four more pins
+    /// (6 to 9) sit at one spot so they group in a bubble.
+    func answersFixtures(screen: String, _ base: [Pin]) -> [Pin] {
+        var pins = base
+        let current = now()
+        if pins.indices.contains(0) {
+            pins[0].mine = true
+            pins[0].author = .you
+            pins[0].newReply = true
+            pins[0].replies = [
+                PinReply(id: Self.fixtureId(screen: screen, index: 200), author: .team, text: "Thanks! We're looking into it.",
+                         createdAt: current.addingTimeInterval(-3600), isNew: true),
+            ]
+        }
+        if pins.indices.contains(2) {
+            pins[2].fixed = true
+            pins[2].fixedIn = Self.answersFixedIn
+        }
+        let spot = Self.answersBusySpot
+        let offsets: [(Double, Double)] = [(-1, -0.5), (1, -0.5), (-0.5, 0.5), (0.5, 0.5)]
+        let comments = ["The total jumps when I change the amount.", "This field cleared itself after a tap.",
+                        "I couldn't tell which option is picked.", "The label here is hard to read."]
+        for (index, offset) in offsets.enumerated() {
+            let number = base.count + index + 1
+            pins.append(Pin(id: Self.fixtureId(screen: screen, index: 400 + index), screen: screen, number: number,
+                            x: spot.x + offset.0 * spot.step, y: spot.y + offset.1 * spot.step, statusId: "open",
+                            type: .problem, version: currentVersion,
+                            createdAt: current.addingTimeInterval(-Double(index + 1) * 3600), mine: false,
+                            upvotes: index, upvoted: false, comment: comments[index], author: .tester,
+                            identifiedName: names ? Self.identifiedName : nil, anchor: nil, replies: []))
+        }
+        return pins
+    }
+
+    /// The thread's fetch marks a new reply seen.
+    static func markSeen(_ pin: inout Pin) {
+        pin.newReply = false
+        for index in pin.replies.indices { pin.replies[index].isNew = false }
+    }
+
+    /// The list's `newReply`, `fixed` and `fixedIn`, when set.
+    static func addAnswers(_ pin: Pin, summary object: inout [String: Any]) {
+        if pin.mine, pin.newReply { object["newReply"] = true }
+        addFixed(pin, &object)
+    }
+
+    /// The thread's `fixed` and `fixedIn`, when set.
+    static func addAnswers(_ pin: Pin, thread object: inout [String: Any]) {
+        addFixed(pin, &object)
+    }
+
+    private static func addFixed(_ pin: Pin, _ object: inout [String: Any]) {
+        guard pin.fixed else { return }
+        object["fixed"] = true
+        if let fixedIn = pin.fixedIn { object["fixedIn"] = fixedIn }
+    }
+}
+
 /// `reviewPins=1`: App Review's review pins, in memory, as the server answers them (one pin of
 /// the team's on every screen; the caller's replies kept for this launch).
 final class StubReviewPins: @unchecked Sendable {
     static let pinId = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b"
     private let lock = NSLock()
     private var replies: [[String: Any]] = []
+    /// Each message's reactions as `SdkReactions` (emoji, count, reacted), in the order first
+    /// given: the pin's under its ID, a reply's under the reply's.
+    private var reactions: [String: [[String: Any]]] = [:]
 
     private static let json = ["Content-Type": "application/json"]
 
     func isReply(_ path: String) -> Bool { path == "/v1/sdk/feedback/\(Self.pinId)/replies" }
+
+    /// `.../feedback/{pin}/reactions/{reaction}` or `.../replies/{replyId}/reactions/{emoji}`.
+    func isReaction(_ path: String) -> Bool {
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count >= 6, parts[3] == Self.pinId else { return false }
+        return (parts.count == 6 && parts[4] == "reactions")
+            || (parts.count == 8 && parts[4] == "replies" && parts[6] == "reactions")
+    }
+
+    /// A reaction on the pin or one of its replies on or off (idempotent): the message's
+    /// reactions after it, as the server answers a review pin (the ordinary list; no votes).
+    func react(_ request: APIRequest) -> HTTPResponse {
+        guard Self.namesTesterBuild(request), request.method == .put || request.method == .delete else {
+            return Self.error(404, "not_found")
+        }
+        let parts = request.path.split(separator: "/").map(String.init)
+        let raw = parts[parts.count - 1].removingPercentEncoding ?? parts[parts.count - 1]
+        // The pin's route takes a key or an emoji; a reply's, an emoji only.
+        guard let key = (parts.count == 6 ? PinReactionKey(rawValue: raw) : nil) ?? PinReactionKey(emoji: raw) else {
+            return Self.error(400, "reaction_invalid")
+        }
+        let target = parts.count == 6 ? Self.pinId : parts[5]
+        let on = request.method == .put
+        let list: [[String: Any]]? = lock.pintivLocked {
+            guard target == Self.pinId || replies.contains(where: { $0["id"] as? String == target }) else { return nil }
+            var list = reactions[target] ?? []
+            let at = list.firstIndex { ($0["emoji"] as? String).flatMap(PinReactionKey.init(emoji:)) == key }
+            let reacted = at.map { list[$0]["reacted"] as? Bool ?? false } ?? false
+            if reacted != on {
+                let count = max(0, (at.map { list[$0]["count"] as? Int ?? 0 } ?? 0) + (on ? 1 : -1))
+                if let at {
+                    if count == 0 { list.remove(at: at) } else { list[at] = ["emoji": key.emoji, "count": count, "reacted": on] }
+                } else if count > 0 {
+                    list.append(["emoji": key.emoji, "count": count, "reacted": on])
+                }
+            }
+            reactions[target] = list
+            return list
+        }
+        guard let list else { return Self.error(404, "not_found") }
+        var answer: [String: Any] = ["reactions": list]
+        if target == Self.pinId {
+            answer["upvotes"] = 0
+            answer["upvoted"] = false
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data()
+        return HTTPResponse(status: 200, headers: Self.json, body: data)
+    }
 
     /// The request names a tester build in full, as the server needs.
     private static func namesTesterBuild(_ request: APIRequest) -> Bool {
@@ -1149,19 +1524,25 @@ final class StubReviewPins: @unchecked Sendable {
         guard request.query.contains(where: { $0.name == "screen" && BuildReviewKey.isValid($0.value) }) else {
             return Self.error(400, "invalid_request")
         }
-        let kept: [[String: Any]] = lock.pintivLocked { replies }
+        let (kept, pinReactions): ([[String: Any]], [[String: Any]]) = lock.pintivLocked {
+            (replies.map { reply in
+                var reply = reply
+                reply["reactions"] = reactions[reply["id"] as? String ?? ""] ?? []
+                return reply
+            }, reactions[Self.pinId] ?? [])
+        }
         let pin: [String: Any] = [
             "id": Self.pinId, "x": 0.58, "y": 0.27, "author": "team",
             "byline": ["name": "Alex K.", "initials": "AK"],
             "comment": "Does the total include your coupon now? Tell us here if it doesn\u{2019}t.",
             "createdAt": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-20)),
-            "replyCount": kept.count, "replies": kept,
+            "replyCount": kept.count, "replies": kept, "reactions": pinReactions,
         ]
         let body = (try? JSONSerialization.data(withJSONObject: ["pins": [pin]])) ?? Data()
         return HTTPResponse(status: 200, headers: Self.json, body: body)
     }
 
-    func reply(_ request: APIRequest) -> HTTPResponse {
+    func reply(_ request: APIRequest, teamAnswers: Bool = false) -> HTTPResponse {
         // As the server: the pin only for the build it is in (the same headers), else 404.
         guard Self.namesTesterBuild(request) else { return Self.error(404, "not_found") }
         guard request.headers["Content-Type"] == "application/json", let body = request.body,
@@ -1172,8 +1553,18 @@ final class StubReviewPins: @unchecked Sendable {
             "byline": ["kind": "you", "name": "You", "initial": "Y"], "text": text,
             "createdAt": ISO8601DateFormatter().string(from: Date()), "editedAt": NSNull(), "images": [Any](),
         ]
+        // The team's answer, as the server serves it: `author` `team`, its byline of kind `team`
+        // and `teamByline` (the member's name and initials).
+        let answer: [String: Any]? = teamAnswers ? [
+            "id": UUID().uuidString.lowercased(), "author": "team",
+            "byline": ["kind": "team", "name": "Alex K.", "initial": "A"],
+            "teamByline": ["name": "Alex K.", "initials": "AK"], "text": "Great, thanks for checking!",
+            "createdAt": ISO8601DateFormatter().string(from: Date().addingTimeInterval(1)), "editedAt": NSNull(),
+            "images": [Any](),
+        ] : nil
         lock.pintivLocked {
             replies.append(reply)
+            if let answer { replies.append(answer) }
             if replies.count > 20 { replies.removeFirst(replies.count - 20) }
         }
         let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
@@ -1183,7 +1574,11 @@ final class StubReviewPins: @unchecked Sendable {
 
 /// `keepSent=1`: the last accepted submission's screenshot (masked, as sent) and screen name, in
 /// Caches (`pintiv-debug-sent/screenshot.jpg`, and `meta.json` with only `screenId`, the pin's
-/// anchor `target` (identities, never text) and the meta's field names). Debug stub only.
+/// anchor `target` (identities, never text), the meta's `target` (`screen` for a whole-screen
+/// comment) and the meta's field names), and what the last events batch went with
+/// (`events.json`). Each also has the request's headers as `URLSession` would send them
+/// (`StubSentHeaders`): the `User-Agent` a wrapper's requests name it in.
+/// Debug stub only.
 enum StubSentSubmissions {
     static var folder: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
@@ -1200,7 +1595,10 @@ enum StubSentSubmissions {
         var kept: [String: Any] = [:]
         if let screen = meta?["screenId"] as? String { kept["screenId"] = screen }
         if let target = (meta?["anchor"] as? [String: Any])?["target"] as? String { kept["anchorTarget"] = target }
+        // A comment on the whole screen: `target: screen`, no annotation.
+        if let target = meta?["target"] as? String { kept["target"] = target }
         kept["metaKeys"] = (meta?.keys).map { Array($0).sorted() } ?? []
+        kept.merge(StubSentHeaders.kept(request)) { _, new in new }
         if let data = try? JSONSerialization.data(withJSONObject: kept) {
             try? data.write(to: folder.appendingPathComponent("meta.json"), options: .atomic)
         }
@@ -1210,6 +1608,44 @@ enum StubSentSubmissions {
         } else {
             try? FileManager.default.removeItem(at: image)
         }
+    }
+
+    /// The last events batch's headers and how many events it had, in `events.json` (never the
+    /// events themselves). Returns the count.
+    @discardableResult
+    static func keepEvents(_ request: APIRequest) -> Int {
+        let body = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let count = min((body?["events"] as? [Any])?.count ?? 0, 50)
+        guard let folder else { return count }
+        var kept = StubSentHeaders.kept(request)
+        kept["events"] = count
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: kept) {
+            try? data.write(to: folder.appendingPathComponent("events.json"), options: .atomic)
+        }
+        return count
+    }
+}
+
+/// The headers a request goes with, as `URLSession` would send them (`APIRequest.urlRequest`: the
+/// wrapper's `User-Agent` is set there, not in `headers`), for `keepSent=1`: every name, and the values
+/// of the ones that name the SDK only (never the key, the install ID or a token). Debug stub only.
+enum StubSentHeaders {
+    static let keptValues = ["User-Agent", "X-Pintiv-Platform", "X-Pintiv-Sdk-Version", "X-Pintiv-Native-Sdk-Version",
+                             "X-Pintiv-Os"]
+
+    /// `userAgent`, `headers` (the kept values) and `headerNames` (every name, sorted).
+    static func kept(_ request: APIRequest, wrapper: PintivWrapper? = PintivWrapper.current) -> [String: Any] {
+        let sent = request.urlRequest(base: request.base ?? .staging, wrapper: wrapper)?.allHTTPHeaderFields ?? [:]
+        var values: [String: String] = [:]
+        for name in keptValues {
+            if let value = sent.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value {
+                values[name] = value
+            }
+        }
+        var kept: [String: Any] = ["headers": values, "headerNames": sent.keys.sorted()]
+        if let agent = values["User-Agent"] { kept["userAgent"] = agent }
+        return kept
     }
 }
 
@@ -1256,6 +1692,73 @@ final class StubBuildReview: @unchecked Sendable {
         }
         return HTTPResponse(status: status == "stored" ? 201 : 200, headers: json,
                             body: Data(#"{"status":"\#(status)"}"#.utf8))
+    }
+}
+/// "Is this fixed for you?" in memory (debug stub only): one ask, served until it was shown or
+/// answered in this run; its routes answer as the server does.
+final class StubFixAsks: @unchecked Sendable {
+    static let askId = "6f1c0d2e-0000-4000-8000-000000000365"
+    /// My feedback's third fixture (its thumbnail drawn in memory with `myFeedbackExtras=1`).
+    static let reportId = "mine_3"
+    private let lock = NSLock()
+    private var shown = false
+    private var answer: String?
+    /// `fixAskLegacy=1`: an older server's ask, without the report's details.
+    let legacy: Bool
+    static let dates = ISO8601DateFormatter()
+
+    init(legacy: Bool = false) {
+        self.legacy = legacy
+    }
+
+    /// The config's `fixAsk`, while one is due.
+    func due() -> [String: Any]? {
+        lock.pintivLocked {
+            guard !shown, answer == nil else { return nil }
+            let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+            var ask: [String: Any] = ["id": Self.askId, "reportId": Self.reportId,
+                                      "comment": "The timer digits blur during saccades.",
+                                      "shippedInVersion": version, "askNumber": 1,
+                                      "rules": ["skipInPinMode": true, "minSessionSeconds": 5] as [String: Any]]
+            // The report's details, as a newer server sends them (`fixAskLegacy=1` leaves them out).
+            guard !legacy else { return ask }
+            let now = Date()
+            ask["reportedAt"] = Self.dates.string(from: now.addingTimeInterval(-6 * 86_400))
+            ask["reportedVersion"] = "0.0.9"
+            ask["screenName"] = NSNull()
+            ask["thumbnail"] = ["url": "https://\(DebugThumbnails.host)/v1/sdk/fix-asks/\(Self.askId)/thumbnail?token=stub",
+                                "width": 74, "height": 160,
+                                "expiresAt": Self.dates.string(from: now.addingTimeInterval(600))] as [String: Any]
+            return ask
+        }
+    }
+
+    func answer(_ request: APIRequest) -> HTTPResponse {
+        let json = ["Content-Type": "application/json"]
+        let path = request.path
+        guard path.hasPrefix("/v1/sdk/fix-asks/\(Self.askId)/") else {
+            return HTTPResponse(status: 404, headers: json, body: Data(#"{"error":{"code":"not_found","message":"stub"}}"#.utf8))
+        }
+        if path.hasSuffix("/shown") {
+            lock.pintivLocked { shown = true }
+            return HTTPResponse(status: 200, headers: json, body: Data(#"{"id":"\#(Self.askId)","askNumber":1}"#.utf8))
+        }
+        let sent: String
+        if let type = request.headers["Content-Type"], type.hasPrefix("multipart/form-data"),
+           let boundary = type.components(separatedBy: "boundary=").last, let body = request.body {
+            let parts = Multipart.parse(body, boundary: boundary)
+            sent = parts.first(where: { $0.name == "answer" }).map { String(decoding: $0.data, as: UTF8.self) } ?? ""
+        } else {
+            let object = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            sent = object?["answer"] as? String ?? ""
+        }
+        let first: String = lock.pintivLocked {
+            if answer == nil { answer = sent }
+            return answer ?? sent
+        }
+        let state = first == "not_now" ? "not_now" : "answered"
+        return HTTPResponse(status: 200, headers: json,
+                            body: Data(#"{"id":"\#(Self.askId)","state":"\#(state)","answer":"\#(first)"}"#.utf8))
     }
 }
 #endif

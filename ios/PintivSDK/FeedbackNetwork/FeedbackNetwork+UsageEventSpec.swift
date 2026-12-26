@@ -12,6 +12,9 @@ package enum UsageEventSpec {
         case ms
         case bool
         case oneOf([String])
+        /// A reaction (`ReactionEmoji`): one of the five's old keys (`reactionEmojis`), or any one
+        /// emoji of at most 32 UTF-8 bytes (`PinReactionKey.validEmoji`), sent as given.
+        case emoji
     }
 
     package struct Prop: Equatable, Sendable {
@@ -43,13 +46,16 @@ package enum UsageEventSpec {
     package static let expiryReasons = ["age", "limit", "signOut", "hostChange", "refused", "unreadable", "userChanged"]
     /// `charsBucket` on `commentSent`: a comment's length as a bucket, never the text.
     package static let charsBuckets = ["1-19", "20-49", "50-99", "100-199", "200+"]
-    /// `emoji` on `reactionAdded` and `reactionRemoved`: the reaction's fixed key.
+    /// `emoji` on `reactionAdded` and `reactionRemoved` for the five older reactions: their old keys.
+    /// Any other one emoji (🔥, 👏, …) of at most 32 UTF-8 bytes goes as itself (`Kind.emoji`).
     package static let reactionEmojis = ["thumbs_up", "eyes", "heart", "tada", "joy"]
-    /// `on` on the reaction events (the web and iOS) and `emojiPickerOpened` (the web's only).
+    /// `on` on the reaction events and `emojiPickerOpened` (the web and iOS).
     package static let reactionTargets = ["feedback", "reply", "team_reply"]
-    /// `from` on the reaction events (the web's; iOS never sends it).
-    package static let reactionSources = ["chip", "picker", "frequent", "search"]
-    /// `from` on `pinUpvoted` and `pinUnupvoted` (iOS sends `box` and `picker`).
+    /// `from` on the reaction events: the web's four, and iOS's `long_press` (a long press's quick
+    /// reactions).
+    package static let reactionSources = ["chip", "picker", "frequent", "search", "long_press"]
+    /// `from` on `pinUpvoted` and `pinUnupvoted`, the spec's three (iOS sends `box` alone now;
+    /// `picker`, deprecated, is still the spec's for older builds).
     package static let upvoteSources = ["box", "picker", "similar"]
     /// The filters `pinsFiltersApplied` says differ from their defaults, each a yes or no.
     package static let filterNames = ["show", "appVersion", "when", "status", "type"]
@@ -57,6 +63,8 @@ package enum UsageEventSpec {
     package static let updatesVia = ["app", "pintiv"]
     /// `source` on `imageAttached` (iOS only ever sends `picker`).
     package static let imageSources = ["picker", "paste", "drop"]
+    /// `answer` on `reporterAskAnswered` ("Is this fixed for you?"; Not now is `reporterAskDismissed`).
+    package static let fixAskAnswers = ["fixed", "still_happening"]
 
     /// `reason` on `webViewCoveredWhole`: why a web view in a screenshot was covered whole instead
     /// of only its page's password and one-time-code fields.
@@ -84,6 +92,9 @@ package enum UsageEventSpec {
         "shortcutUsed": [:],
         "shakeOpened": [:],
         "draftRestored": [:],
+        "draftOffered": [:],
+        "draftDiscarded": [:],
+        "pinNudged": [:],
         "chooserShown": [:],
         "chooserCaptureChosen": [:],
         "chooserIdeasChosen": [:],
@@ -93,8 +104,19 @@ package enum UsageEventSpec {
         "pickScreenHintShown": [:],
         "pickScreenCancelled": ["sent": count],
         "launcherMoved": ["side": Prop(.oneOf(["left", "right"]), required: true)],
-        "pinModeLeftToScroll": [:],
-        "pinRedropped": ["via": Prop(.oneOf(["swipe_down"]), required: true)],
+        "pinModeLeftToScroll": [:],  // No longer sent: a drag in pin mode scrolls the app (pinModeScrolled).
+        // The app (or the page) scrolling under pin mode, once it settled.
+        "pinModeScrolled": ["axis": Prop(.oneOf(["x", "y"]), required: true)],
+        "pinRedropped": ["via": Prop(.oneOf(["swipe_down", "close_button"]), required: true)],
+        // The comment sheet's × or grabber, counted at the tap.
+        "commentSheetClosed": [
+            "via": Prop(.oneOf(["close_button", "swipe_down"]), required: true),
+            "kept": Prop(.bool, required: true),
+            "pinModeOn": Prop(.bool, required: true),
+        ],
+        // The comment sheet swiped down with something in it: "Discard your comment?" and its answer.
+        "discardPromptShown": [:],
+        "discardPromptAnswered": ["answer": Prop(.oneOf(["keep", "discard"]), required: true)],
         "pinPlaced": [:],
         "areaSelected": [:],
         "reviewOpened": [:],
@@ -161,8 +183,15 @@ package enum UsageEventSpec {
         "drawUndone": [:],
         "similarShown": ["count": count],
         "similarUpvoted": [:],
+        "upvotedInstead": [:],
+        "upvotedInsteadUndone": [:],
         "myFeedbackOpened": [:],
         "myFeedbackItemOpened": [:],
+        // "Is this fixed for you?" (the web, Android and iOS): the ask shown, answered (`answer`), or closed with
+        // Not now, ✕ or a tap outside. Never the comment, the answer's text, the report or the version.
+        "reporterAskShown": [:],
+        "reporterAskAnswered": ["answer": Prop(.oneOf(fixAskAnswers), required: true)],
+        "reporterAskDismissed": [:],
         "screenshotPromptShown": [:],
         "screenshotPromptAccepted": [:],
         "screenshotPromptDismissed": [:],
@@ -203,16 +232,16 @@ package enum UsageEventSpec {
         // `sdk_feedback_archived` and `sdk_feedback_restored`, apart from the server's own counts.
         "feedbackArchived": ["from": Prop(.oneOf(["menu"]), required: true)],
         "feedbackRestored": ["from": Prop(.oneOf(["toast", "my_feedback"]), required: true)],
-        // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends); `on` is
-        // what was reacted to (the web and iOS send it); `from` mirrors the spec's list (the web
-        // sends it; iOS never does).
-        "reactionAdded": ["emoji": Prop(.oneOf(reactionEmojis), required: true),
+        // The spec takes any one emoji as `emoji` (and the five keys, which iOS sends for those);
+        // `on` is what was reacted to and `from` where it was picked (the web and iOS send both: iOS
+        // `long_press`, `frequent`, `search` and `picker`).
+        "reactionAdded": ["emoji": Prop(.emoji, required: true),
                           "on": Prop(.oneOf(reactionTargets), required: false),
                           "from": Prop(.oneOf(reactionSources), required: false)],
-        "reactionRemoved": ["emoji": Prop(.oneOf(reactionEmojis), required: true),
+        "reactionRemoved": ["emoji": Prop(.emoji, required: true),
                             "on": Prop(.oneOf(reactionTargets), required: false),
                             "from": Prop(.oneOf(reactionSources), required: false)],
-        // These two mirror the spec's list of events (the web's emoji picker); iOS never sends them.
+        // The full emoji picker (the web's and iOS's): it opened, on what; a search settled, its count.
         "emojiPickerOpened": ["on": Prop(.oneOf(reactionTargets), required: true)],
         "emojiSearched": ["count": count],
         // These two mirror the spec's list of events (the web's comment switch and pin preview);
@@ -237,6 +266,17 @@ package enum UsageEventSpec {
         "pinsBrowseShown": ["count": count],
         "pinsBrowseHidden": [:],
         "pinOpenedFromBrowse": [:],
+        // Answers and trust (iOS): the reply dot, fixed pins, busy spots, What's sent and comments on the
+        // whole screen. Counts and fixed values only: never a pin's text, a version or a screen.
+        "replyDotShown": [:],
+        "newReplyOpened": [:],
+        "fixedPinOpened": [:],
+        "updateNudgeShown": [:],
+        "clusterExpanded": ["size": count],
+        "screenshotPreviewOpened": [:],
+        "screenshotTurnedOff": ["from": Prop(.oneOf(["preview"]), required: true)],
+        "wholeScreenStarted": ["from": Prop(.oneOf(["pill", "voiceover"]), required: true)],
+        "wholeScreenSent": [:],
         // A web view in a screenshot covered whole: its page couldn't be read for its password and
         // one-time-code fields. Only the reason, never a URL or the page's content.
         "webViewCoveredWhole": ["reason": Prop(.oneOf(webViewCoverReasons), required: true)],
@@ -271,6 +311,9 @@ package enum UsageEventSpec {
         case (.ms, .int(let number)): return .int(min(max(0, number), maxMs))
         case (.bool, .bool): return value
         case (.oneOf(let values), .string(let word)): return values.contains(word) ? value : nil
+        case (.emoji, .string(let word)):
+            if reactionEmojis.contains(word) { return value }
+            return PinReactionKey.validEmoji(word) == word ? value : nil
         default: return nil
         }
     }

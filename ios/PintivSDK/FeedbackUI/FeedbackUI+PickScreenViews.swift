@@ -48,7 +48,7 @@ final class PickScreenViewController: FloatingButtonViewController {
          entrance: PickScreenEntrance = .none) {
         self.position = position
         self.hintKind = hintKind
-        self.showsHint = hintKind == .navigate || hintKind == .scroll
+        self.showsHint = hintKind == .navigate
         self.entrance = entrance
         super.init(theme: theme, allowsDragging: false)
     }
@@ -57,6 +57,15 @@ final class PickScreenViewController: FloatingButtonViewController {
     private var accessoryBubble: UIView? {
         if let tourTip { return tourTip }
         return showsHint ? hint : nil
+    }
+
+    /// The pin's look (the floating button's), and a fresh config's Branding on the hint and the
+    /// after-send tip beside it too.
+    override func apply(theme: PintivTheme, animated: Bool = false) {
+        super.apply(theme: theme, animated: animated)
+        guard isViewLoaded else { return }
+        hint.configure(theme: theme)
+        tourTip?.apply(theme: theme)
     }
 
     override func viewDidLoad() {

@@ -75,6 +75,9 @@ package struct SubmissionMeta: Sendable, Equatable {
     package var contactEmail: String?
     /// With a screenshot only.
     package var pin: DraftPin?
+    /// About the whole screen (`meta.target: screen`): never with `pin` or
+    /// `anchor`, which the JSON then leaves out whatever they hold.
+    package var wholeScreen = false
     /// With a screenshot only.
     package var capture: CaptureMetadata?
     /// The app's context (`Pintiv.context`): at most 20 pairs the server keeps. Nil or empty:
@@ -106,7 +109,9 @@ package struct SubmissionMeta: Sendable, Equatable {
         ]
         if let contactEmail { object["contactEmail"] = contactEmail }
         if let context, !context.isEmpty { object["context"] = context }
-        if let pin {
+        if wholeScreen {
+            object["target"] = "screen"
+        } else if let pin {
             object["annotation"] = ["type": "pin", "x": SubmissionMeta.decimal(pin.x), "y": SubmissionMeta.decimal(pin.y)]
             if let anchor = anchor?.sendable { object["anchor"] = anchor.jsonObject() }
         }
@@ -223,16 +228,52 @@ package enum NetworkEvent: String, Sendable, CaseIterable {
     case signInFailed
 }
 
+/// Why a send failed (`submitFailed`'s `reason`). A small closed set, no text from the answer.
+package enum SubmitFailureReason: String, Sendable, CaseIterable {
+    /// `401`: the project key, the identity token or the sign-in session was refused (and the
+    /// comment couldn't be kept for a newer one).
+    case unauthorized
+    /// Refused for good for what it holds (`400` and any other refusal).
+    case refused
+    /// Too large (`413`, or over the project's upload limit before sending).
+    case tooLarge
+    /// A type the server doesn't take (`415`).
+    case unsupported
+    /// Feedback is off: the project turned it off (`403`), the feature is off, or the app turned
+    /// pintiv off (`isEnabled = false`).
+    case disabled
+    /// No answer on every try, and it couldn't be kept on the device.
+    case network
+    /// The server couldn't take it now (`408`, `429`, `5xx`) on every try, and it couldn't be kept.
+    case server
+
+    package init(_ failure: APIFailure) {
+        switch failure {
+        case .unauthorized: self = .unauthorized
+        case .payloadTooLarge: self = .tooLarge
+        case .unsupportedMediaType: self = .unsupported
+        case .feedbackDisabled, .featureOff, .notConfigured: self = .disabled
+        case .network, .cancelled: self = .network
+        case .server, .rateLimited, .unexpected(status: 408): self = .server
+        case .invalidRequest, .invalidCode, .signInMethodUnavailable, .conflict, .editClosed, .invalidResponse,
+             .unexpected: self = .refused
+        }
+    }
+}
+
 /// Sends a request, retrying it as `RetryPolicy` says (each retry reports `retried`).
 package struct RetryingSender: Sendable {
     package var transport: HTTPTransporting
     package var clock: PintivClock
     package var policy: RetryPolicy
     package var onRetry: @Sendable () -> Void
+    /// Asked right before each try, the first included: false stops it (`cancelled`), nothing sent.
+    package var mayContinue: @Sendable () -> Bool = { true }
 
     package func send(_ request: APIRequest) async -> Result<HTTPResponse, TransportFailure> {
         var retries = 0
         while true {
+            guard mayContinue() else { return .failure(.cancelled) }
             let outcome = await transport.send(request)
             if Task.isCancelled { return .failure(.cancelled) }
             switch policy.decide(outcome, retriesSoFar: retries, now: clock.now()) {
@@ -275,7 +316,7 @@ package enum SubmissionBuilder {
         var email = draft.contactEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = email, !(3...320).contains(value.unicodeScalars.count) || !value.contains("@") { email = nil }
         let screenId = draft.screenId.flatMap { $0.isEmpty ? nil : DeviceInfo.prefix($0, scalars: maxScreenIdLength) }
-        let meta = SubmissionMeta(comment: comment, type: draft.type, screenId: screenId, device: device,
+        var meta = SubmissionMeta(comment: comment, type: draft.type, screenId: screenId, device: device,
                                   contactEmail: email,
                                   pin: screenshot == nil ? nil : draft.pin,
                                   capture: screenshot == nil ? nil : draft.capture.map(clamped),
@@ -283,6 +324,11 @@ package enum SubmissionBuilder {
                                   anchor: screenshot == nil || draft.pin == nil ? nil : draft.anchor?.sendable,
                                   annotations: screenshot == nil ? nil : sendableAnnotations(draft.annotations),
                                   updates: draft.updatesChoice)
+        if draft.wholeScreen {
+            meta.wholeScreen = true
+            meta.pin = nil
+            meta.anchor = nil
+        }
         return .success((meta, screenshot))
     }
 

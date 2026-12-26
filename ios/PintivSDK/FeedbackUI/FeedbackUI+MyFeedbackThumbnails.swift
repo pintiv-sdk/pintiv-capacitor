@@ -74,6 +74,12 @@ final class MyFeedbackThumbnails: ObservableObject {
         start(url)
     }
 
+    /// A just-sent pin's image (`InstantPins.localImageURL`), already drawn: kept as any loaded one.
+    func put(_ image: UIImage, for url: URL) {
+        cache.setObject(image, forKey: url as NSURL, cost: max(1, PintivNumber.int(image.size.width * image.size.height * 4)))
+        version &+= 1
+    }
+
     private func start(_ url: URL) {
         inFlight.insert(url)
         let fetcher = fetcher
@@ -93,7 +99,7 @@ final class MyFeedbackThumbnails: ObservableObject {
         guard started == generation else { return }
         inFlight.remove(url)
         if let image = loaded {
-            let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+            let cost = PintivNumber.int(image.size.width * image.scale * image.size.height * image.scale * 4)
             cache.setObject(image, forKey: url as NSURL, cost: max(1, cost))
             version &+= 1
         } else {
@@ -166,7 +172,9 @@ struct URLSessionThumbnailFetcher: ThumbnailFetching {
         #if DEBUG
         if let stub = DebugThumbnails.data(for: url) { return stub }
         #endif
-        guard url.scheme?.lowercased() == "https" else { return nil }
+        // https only; plain http only to this device (a local API in development).
+        let local = ["127.0.0.1", "localhost", "::1"].contains(url.host?.lowercased() ?? "")
+        guard url.scheme?.lowercased() == "https" || (url.scheme?.lowercased() == "http" && local) else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpShouldHandleCookies = false
         do {

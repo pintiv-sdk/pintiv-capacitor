@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 
 // The pin's thread: the comment with its author, date and status chip, its upvote box at the
-// right, its images (the caller's own), the reactions under the text (thumbs up is the upvote, in
-// the box), the replies with their own reactions and the reply field with its images. Never
+// right, its images (the caller's own), the reactions under the text (👍 among them, an ordinary
+// reaction apart from the upvote box), the replies with their own reactions and the reply field with its images. Never
 // anyone else's screenshot: the thread has none.
 
 /// What an upvote, reaction or reply result changed on a pin, for the pin list to merge.
@@ -12,7 +12,8 @@ enum PinThreadChange: Equatable {
     case upvote(id: String, upvotes: Int, upvoted: Bool)
     /// One more reply; `threadCount`: the loaded thread's replies, when it was loaded.
     case replied(id: String, threadCount: Int?)
-    /// The server's reaction state for the pin (all five; thumbs up is the upvote).
+    /// The server's reaction state for the pin (the five, then any other emoji; 👍 is an ordinary
+    /// reaction, apart from the upvotes).
     case reactions(id: String, reactions: [PinReaction], upvotes: Int, upvoted: Bool)
     /// One reply fewer (the person deleted their own).
     case replyRemoved(id: String)
@@ -34,11 +35,7 @@ enum PinThreadChange: Equatable {
         case let .upvote(_, upvotes, upvoted):
             pin.upvotes = max(0, upvotes)
             pin.upvoted = upvoted
-            // Thumbs up is the upvote: the list's copy of it follows.
-            if let index = pin.reactions.firstIndex(where: { $0.key == .thumbsUp }) {
-                pin.reactions[index].count = pin.upvotes
-                pin.reactions[index].reacted = upvoted
-            }
+            // The upvote never touches the reactions: 👍 is an ordinary one.
         case let .replied(_, threadCount):
             pin.replies = max(max(0, pin.replies) + 1, threadCount ?? 0)
         case let .reactions(_, reactions, upvotes, upvoted):
@@ -70,11 +67,10 @@ final class PinThreadModel: ObservableObject {
         case failed
     }
 
-    /// Where an upvote came from, for `pinUpvoted`'s `from`: the upvote box, or 👍 in the
-    /// feedback's reaction picker.
+    /// Where an upvote came from, for `pinUpvoted`'s `from`: the upvote box, the only way to it
+    /// (👍 in the reactions is an ordinary reaction).
     enum UpvoteSource: String, Equatable {
         case box
-        case picker
     }
 
     /// A reaction on one of the thread's replies, for its request in flight.
@@ -109,7 +105,8 @@ final class PinThreadModel: ObservableObject {
     }
 
     let pin: PinSummary
-    let statuses: [PinStatus]
+    /// The config's statuses (a fresh config's replace them while the thread shows).
+    @Published var statuses: [PinStatus]
     /// Called when the upvote or the reply count changed (the pin list merges it into its copy:
     /// only what the result changed, never this model's snapshot of the rest).
     var onPinChanged: ((PinThreadChange) -> Void)?
@@ -117,7 +114,9 @@ final class PinThreadModel: ObservableObject {
     /// with where it came from).
     var onReplySent: (() -> Void)?
     var onUpvoteToggled: ((Bool, UpvoteSource) -> Void)?
-    /// Called once the server took a reaction other than thumbs up (`true` on); thumbs up reports
+    /// Called once the thread's load ended (`true`: it loaded), not when it was dropped.
+    var onLoadEnded: ((Bool) -> Void)?
+    /// Called once the server took a reaction, 👍 included (`true` on); the upvote box reports
     /// through `onUpvoteToggled`.
     var onReactionToggled: ((PinReactionKey, Bool) -> Void)?
     /// The owner's image picker: called with how many more images fit and a completion that takes
@@ -132,6 +131,15 @@ final class PinThreadModel: ObservableObject {
     /// The project's My feedback is on: only then does ⋯ offer Archive (My feedback › Archived is
     /// where it comes back from). The host sets it.
     var archiveAllowed = false
+    /// A load is on its way.
+    var isLoading: Bool { loadTask != nil }
+    /// A just-sent pin's thread: its own words until it lands, every call waiting for its ID.
+    var sent: SentPin?
+    /// Delete on a just-sent pin not on the server yet (Undo during the hold, else withdrawn): the host's.
+    var onDeleteSent: ((SentPin) -> Result<Void, APIFailure>)?
+    /// How many loads failed in a row: the first shows nothing (the person's next action tries again,
+    /// quietly); from the second, "Couldn't load this thread." with Try again.
+    @Published private(set) var loadFailures = 0
 
     /// An image attached to the reply, with its small preview once decoded (off the main thread).
     struct AttachedImage: Identifiable, Equatable {
@@ -149,13 +157,13 @@ final class PinThreadModel: ObservableObject {
     @Published private(set) var upvoted: Bool
     @Published private(set) var isTogglingUpvote = false
     @Published private(set) var replyState: ReplyState = .idle
-    /// The reactions other than thumbs up, by key (`reactions` adds thumbs up from the upvote).
-    @Published private var reactionStates: [PinReactionKey: PinReaction]
+    /// The feedback's reactions, by emoji, 👍 among them (the upvotes are `upvotes`, apart).
+    @Published private var reactionStates: ReactionTally
     /// The reactions whose request is in flight (one at a time each).
     @Published private(set) var togglingReactions: Set<PinReactionKey> = []
-    /// Each reply's reactions, by reply ID and key (👍 is an ordinary reaction there). At most
+    /// Each reply's reactions, by reply ID and emoji (👍 is an ordinary reaction there). At most
     /// `PinThread.maxReplies` replies' worth.
-    @Published private var replyReactionStates: [String: [PinReactionKey: PinReaction]] = [:]
+    @Published private var replyReactionStates: [String: ReactionTally] = [:]
     /// The reply reactions whose request is in flight (one at a time each).
     @Published private(set) var togglingReplyReactions: Set<ReplyReactionKey> = []
     /// The images going with the next reply (at most `PinThread.maxImages`).
@@ -230,6 +238,11 @@ final class PinThreadModel: ObservableObject {
     private var replyDeleteTask: Task<Void, Never>?
     private var editTask: Task<Void, Never>?
     private var nextImageId = 0
+    /// The reactions and the upvote changed while the thread was loading (they work from the first
+    /// frame): the server took them after the thread's answer may have been read, so that answer
+    /// leaves them as they are.
+    private var reactionsChangedDuringLoad: Set<PinReactionKey> = []
+    private var upvoteChangedDuringLoad = false
     private var isCancelled = false
     /// The popover closed: nothing new starts, but an upvote or reply already sent still lands.
     private(set) var isClosed = false
@@ -240,23 +253,28 @@ final class PinThreadModel: ObservableObject {
         self.client = client
         upvotes = max(0, pin.upvotes)
         upvoted = pin.upvoted
-        reactionStates = Self.byKey(pin.reactions)
+        reactionStates = ReactionTally(pin.reactions)
     }
 
-    /// The reactions other than thumbs up, by key, counts never negative.
-    private static func byKey(_ reactions: [PinReaction]) -> [PinReactionKey: PinReaction] {
-        var states: [PinReactionKey: PinReaction] = [:]
-        for reaction in reactions where reaction.key != .thumbsUp {
-            states[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count), reacted: reaction.reacted)
-        }
-        return states
-    }
+    /// The running app's version, for the fix's update line (tests set it).
+    var runningVersion: String? = AppVersion.running
+    /// `updateNudgeShown` was counted for this open.
+    private(set) var updateNudgeCounted = false
+    /// The most different emoji on one comment (the server's limit; 👍 counts like any other, on
+    /// the feedback too, and the upvotes never do).
+    static let maxDifferentEmoji = 20
 
     // MARK: What the view shows
 
     /// "App user · 2 days ago · 6.0.3" (the author as the server shows it: "Sam R. · …").
     var header: String {
         PinsStrings.threadHeader(author: authorName, relativeDate: relativeDate, version: thread?.version ?? pin.version)
+    }
+
+    /// A long press opens a message's quick reactions: the thread is in, no editor open, and it
+    /// can still send.
+    var canReactByLongPress: Bool {
+        loadState == .loaded && !isEditing && client != nil && !isCancelled && !isClosed
     }
 
     /// The comment's author role: the thread's, else the pin's (until the thread is in).
@@ -274,8 +292,9 @@ final class PinThreadModel: ObservableObject {
         PinsStrings.threadHeaderDetails(relativeDate: relativeDate, version: thread?.version ?? pin.version)
     }
 
+    /// The thread's date, else the pin list's (so "20 minutes ago" shows from the first frame).
     private var relativeDate: String? {
-        guard let date = thread?.createdAt else { return nil }
+        guard let date = thread?.createdAt ?? pin.createdAt else { return nil }
         return Self.relativeFormatter.localizedString(for: date, relativeTo: now())
     }
 
@@ -285,8 +304,9 @@ final class PinThreadModel: ObservableObject {
         return statuses.first { $0.id == id }
     }
 
-    /// The comment, or the pin's preview until the thread is in.
-    var comment: String { thread?.comment ?? pin.preview }
+    /// The comment, or the pin's preview until the thread is in: a preview that may have been cut
+    /// ends at a whole word with "…", never mid-word.
+    var comment: String { thread?.comment ?? PinPreviewText.shown(pin.preview, mayBeCut: pin.previewMayBeCut) }
 
     var replies: [PinReply] { thread?.replies ?? [] }
 
@@ -297,28 +317,104 @@ final class PinThreadModel: ObservableObject {
             && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// All five reactions in the spec's order, zero counts included; thumbs up is the upvote.
-    var reactions: [PinReaction] {
-        PinReactionKey.allCases.map { key in
-            key == .thumbsUp ? PinReaction(key: key, count: upvotes, reacted: upvoted)
-                : reactionStates[key] ?? PinReaction(key: key)
+    /// All five reactions in the spec's order, zero counts included, then any other emoji given;
+    /// 👍 is an ordinary reaction, apart from the upvotes.
+    var reactions: [PinReaction] { reactionStates.list }
+
+    /// The chips under the comment: the reactions given, 👍 among them (the upvote box beside
+    /// them shows the upvotes).
+    var shownReactions: [PinReaction] { ThreadReactions.chips(reactions) }
+
+    /// A reply's five reactions in the spec's order, zero counts included, then any other emoji
+    /// given (👍 is an ordinary reaction there).
+    func reactions(forReply replyId: String) -> [PinReaction] {
+        (replyReactionStates[replyId] ?? ReactionTally()).list
+    }
+
+    /// What `target` is for the reaction events: the feedback, or a reply by who wrote it.
+    func eventTarget(_ target: ReactionTarget) -> ReactionEventTarget {
+        switch target {
+        case .feedback: return .feedback
+        case .reply(let id): return ReactionEventTarget(replyBy: replies.first { $0.id == id }?.author ?? .tester)
         }
     }
 
-    /// The chips under the comment: the reactions given, without thumbs up (the upvote box
-    /// shows it).
-    var shownReactions: [PinReaction] { ThreadReactions.chips(reactions, onFeedback: true) }
+    /// The quick reactions' + opened the full picker for `target`: `emojiPickerOpened`.
+    func fullPickerOpened(for target: ReactionTarget) {
+        CommentEvents.emojiPickerOpened(target: eventTarget(target))
+    }
 
-    /// A reply's five reactions in the spec's order, zero counts included (👍 is an ordinary
-    /// reaction there).
-    func reactions(forReply replyId: String) -> [PinReaction] {
-        let states = replyReactionStates[replyId] ?? [:]
-        return PinReactionKey.allCases.map { states[$0] ?? PinReaction(key: $0) }
+    /// The reactions `target`'s message has, as `reactions` and `reactions(forReply:)` list them.
+    func reactions(on target: ReactionTarget) -> [PinReaction] {
+        switch target {
+        case .feedback: return reactions
+        case .reply(let id): return reactions(forReply: id)
+        }
+    }
+
+    /// `keys` with `target`'s state for each (0 and not given for one it hasn't).
+    func reactions(_ keys: [PinReactionKey], on target: ReactionTarget) -> [PinReaction] {
+        let current = reactions(on: target)
+        return keys.map { key in current.first { $0.key == key } ?? PinReaction(key: key) }
+    }
+
+    /// The long-press bar's six (👍 ❤️ 😂 🎉 🔥 👏) with `target`'s state.
+    func quickReactions(on target: ReactionTarget) -> [PinReaction] {
+        reactions(QuickReactions.keys, on: target)
+    }
+
+    /// The smiley's picker: the five, 🔥 and 👏, then any other emoji the message has.
+    func pickerReactions(on target: ReactionTarget) -> [PinReaction] {
+        let others = reactions(on: target).map(\.key).filter { !QuickReactions.pickerKeys.contains($0) }
+        return reactions(QuickReactions.pickerKeys + others, on: target)
+    }
+
+    /// Toggles `key` on `target`'s message, as its chip does (`from`: where it was picked).
+    func toggle(_ key: PinReactionKey, on target: ReactionTarget, from: ReactionFrom? = nil) {
+        switch target {
+        case .feedback: toggleReaction(key, from: from)
+        case .reply(let id): toggleReplyReaction(replyId: id, key: key, from: from)
+        }
+    }
+
+    // MARK: A fixed item
+
+    /// The item is fixed (the status people see is the project's fixed one): the thread's, else
+    /// the pin's until the thread is in.
+    var isFixed: Bool { thread?.fixed ?? pin.fixed }
+
+    /// The version the fix shipped in, while fixed.
+    var fixedIn: String? {
+        guard isFixed else { return nil }
+        return thread.map(\.fixedIn) ?? pin.fixedIn
+    }
+
+    /// The status chip's words for a fixed item: "Fixed in 6.0.4", or "Fixed" without a version;
+    /// nil when it isn't fixed (the config's status shows).
+    var fixedChipText: String? {
+        guard isFixed else { return nil }
+        return fixedIn.map(PinsStrings.fixedIn) ?? PinsStrings.fixed
+    }
+
+    /// "You’re on 6.0.3. Update the app to get the fix.": only while fixed in a version the
+    /// running app is older than (`FixVersion`); nil otherwise, or when either version can't be
+    /// read.
+    var updateLine: String? {
+        guard let fixedIn, let running = runningVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              FixVersion.isOlder(running, than: fixedIn) else { return nil }
+        return PinsStrings.updateForFix(current: String(running.prefix(FixVersion.maxLength)))
+    }
+
+    /// The update line came on screen: `updateNudgeShown`, once for this open.
+    func updateLineShown() {
+        guard !updateNudgeCounted, !isCancelled, updateLine != nil else { return }
+        updateNudgeCounted = true
+        AnswersEvents.updateNudgeShown()
     }
 
     /// The chips under a reply: the reactions given.
     func shownReactions(forReply replyId: String) -> [PinReaction] {
-        ThreadReactions.chips(reactions(forReply: replyId), onFeedback: false)
+        ThreadReactions.chips(reactions(forReply: replyId))
     }
 
     /// A reply's header after its author: "1 hour ago"; nil without a date.
@@ -495,10 +591,11 @@ final class PinThreadModel: ObservableObject {
     /// failure keeps the editor with "Couldn't save. Try again."
     func saveEdit() {
         guard canSaveEdit, let client else { return }
+        if waitsForLanding({ [weak self] in self?.saveEdit() }) { return }
         let text = Self.capped(editText.trimmingCharacters(in: .whitespacesAndNewlines), max: PinThread.maxCommentLength)
         guard text != comment else { return cancelEdit() }
         editState = .saving
-        let id = pin.id
+        let id = callId
         // Holds the model until the request ends (see `toggleUpvote`): a result that comes after
         // the popover closed still reaches the pin list.
         editTask = Task {
@@ -517,8 +614,15 @@ final class PinThreadModel: ObservableObject {
 
     private func startOwnAction(_ action: OwnAction) {
         guard canStartOwnAction, let client else { return }
+        if action == .archive, waitsForLanding({ [weak self] in self?.startOwnAction(.archive) }) { return }
         ownActionState = .working(action)
-        let id = pin.id
+        // A just-sent pin not on the server yet: Undo during the hold, else withdrawn (the host's).
+        if action == .delete, let sent, let deleteSent = onDeleteSent {
+            if case .onServer = InstantPins.delete(sent.state, landedId: sent.landedId) {} else {
+                return applyOwnAction(deleteSent(sent), .delete)
+            }
+        }
+        let id = callId
         // Holds the model until the request ends (see `toggleUpvote`): a result that comes after
         // the popover closed still takes the pin off.
         ownActionTask = Task {
@@ -540,7 +644,7 @@ final class PinThreadModel: ObservableObject {
               let reply = replies.first(where: { $0.id == replyId }), canDelete(reply) else { return }
         deletingReplyId = replyId
         failedReplyId = nil
-        let id = pin.id
+        let id = callId
         replyDeleteTask = Task {
             let result = await client.deleteReply(feedbackId: id, replyId: replyId)
             guard !Task.isCancelled else { return }
@@ -550,22 +654,70 @@ final class PinThreadModel: ObservableObject {
 
     // MARK: Actions
 
-    /// Loads the thread (off the main thread; the result comes back to it).
+    /// Loads the thread (off the main thread; the result comes back to it). Nothing shows while it
+    /// loads. A just-sent pin's is its own words at once, until it lands (then the server's, or its own
+    /// words if that fails).
     func load() {
         guard !isCancelled, !isClosed else { return }
         loadTask?.cancel()
         loadState = .loading
         guard let client else {
+            loadFailures = max(loadFailures + 1, 2)
             loadState = .failed
             return
         }
-        let id = pin.id
+        let own = sent?.thread
+        let landed = sent?.landedId
+        if let own, landed == nil { return applyThread(.success(own)) }
+        let id = landed ?? pin.id
         loadTask = Task { [weak self] in
-            let result = await client.thread(feedbackId: id)
+            var result = await client.thread(feedbackId: id)
+            if let own, case .failure = result { result = .success(own) }
             guard !Task.isCancelled else { return }
             self?.applyThread(result)
         }
     }
+
+    /// The ID calls go to: the pin's; a just-sent pin's once it landed (until then its local ID, which
+    /// the request builder refuses: such a call fails and never leaves the device).
+    private var callId: String { sent?.landedId ?? pin.id }
+
+    /// A just-sent pin still on its way: `action` runs once its send ends, even after the card closed
+    /// (true: it waits). One that didn't land then fails as with no connection, and says so.
+    @inline(never) @_semantics("optimize.sil.specialize.generic.never")
+    private func waitsForLanding(_ action: @escaping () -> Void) -> Bool {
+        guard let sent, sent.landedId == nil, sent.state == .holding || sent.state == .sending else { return false }
+        sent.whenLanded { [weak self] _ in
+            guard let self, !self.isCancelled else { return }
+            let closed = isClosed
+            isClosed = false
+            action()
+            isClosed = closed
+        }
+        return true
+    }
+
+    /// The person acted on the thread (a reaction, the upvote, the reply field or Send): after a first
+    /// failed load, it's tried again once, quietly.
+    func personActed() {
+        guard loadState == .failed, !InstantPins.showsLoadFailure(failures: loadFailures), loadTask == nil else { return }
+        load()
+    }
+
+    /// "Couldn't load this thread." shows (from the second failure in a row).
+    var showsLoadFailure: Bool { loadState == .failed && InstantPins.showsLoadFailure(failures: loadFailures) }
+
+    /// VoiceOver still hears that the thread is loading, when it takes longer than a moment (the
+    /// host calls it as the thread shows).
+    func announceLoadingIfSlow() {
+        guard loadState == .loading, UIAccessibility.isVoiceOverRunning || Self.announcesLoadingForTests else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + InstantPins.spokenLoadingAfter) { [weak self] in
+            if self?.loadState == .loading, self?.isClosed == false { PintivAccessibility.announce(PinsStrings.loading) }
+        }
+    }
+
+    /// Tests: the slow load's announcement without VoiceOver running.
+    static var announcesLoadingForTests = false
 
     /// The popover closed: the thread's load is dropped, but an upvote or reply already sent
     /// finishes and still reports (`onPinChanged`, `onReplySent`, `onUpvoteToggled`), so the pin
@@ -597,16 +749,19 @@ final class PinThreadModel: ObservableObject {
         replyDeleteTask = nil
     }
 
-    /// The upvote box (or 👍 in the picker, `from` `.picker`): flips at once, and goes back if
-    /// the server says no. One at a time: a tap while one is in flight is ignored.
+    /// The upvote box, the only way to the upvote: flips at once, and goes back if the server
+    /// says no. One at a time: a tap while one is in flight is ignored.
     func toggleUpvote(from source: UpvoteSource = .box) {
+        personActed()
         guard !isCancelled, !isClosed, !isTogglingUpvote, let client else { return }
+        if waitsForLanding({ [weak self] in self?.toggleUpvote(from: source) }) { return }
         let before = (upvotes, upvoted)
         let on = !upvoted
         upvoted = on
         upvotes = max(0, upvotes + (on ? 1 : -1))
         isTogglingUpvote = true
-        let id = pin.id
+        if loadState != .loaded { upvoteChangedDuringLoad = true }
+        let id = callId
         // Holds the model until the request ends (bounded by its timeout), so a result that
         // comes after the popover closed still reaches the pin list.
         upvoteTask = Task {
@@ -617,27 +772,32 @@ final class PinThreadModel: ObservableObject {
     }
 
     /// A reaction chip or the picker: flips at once and goes back if the server says no; one
-    /// request at a time per reaction. Thumbs up is the upvote (`toggleUpvote`, from the picker:
-    /// the box is the only other way to it).
-    func toggleReaction(_ key: PinReactionKey) {
-        guard key != .thumbsUp else { return toggleUpvote(from: .picker) }
+    /// request at a time per reaction. 👍 is an ordinary reaction, sent to the reactions route like
+    /// any other: it never upvotes.
+    func toggleReaction(_ key: PinReactionKey, from: ReactionFrom? = nil) {
+        personActed()
         guard !isCancelled, !isClosed, !togglingReactions.contains(key), let client else { return }
+        if waitsForLanding({ [weak self] in self?.toggleReaction(key, from: from) }) { return }
         let before = reactionStates[key] ?? PinReaction(key: key)
         let on = !before.reacted
+        // A 21st different emoji: the server would refuse it.
+        if on, before.count == 0, reactionStates.givenCount() >= Self.maxDifferentEmoji { return }
         reactionStates[key] = PinReaction(key: key, count: max(0, before.count + (on ? 1 : -1)), reacted: on)
         togglingReactions.insert(key)
-        let id = pin.id
+        if loadState != .loaded { reactionsChangedDuringLoad.insert(key) }
+        let id = callId
         // Holds the model until the request ends (see `toggleUpvote`).
         reactionTasks[key] = Task {
-            let result = await client.setReaction(feedbackId: id, reaction: key, on: on)
+            let result = await client.setReaction(feedbackId: id, reaction: key, on: on, from: from?.rawValue)
             guard !Task.isCancelled else { return }
-            self.applyReaction(result, key: key, on: on, before: before)
+            self.applyReaction(result, key: key, on: on, before: before, from: from)
         }
     }
 
     /// A reply's chip or its picker: flips at once and goes back if the server says no; one
     /// request at a time per reply and reaction. 👍 is an ordinary reaction on a reply.
-    func toggleReplyReaction(replyId: String, key: PinReactionKey) {
+    func toggleReplyReaction(replyId: String, key: PinReactionKey, from: ReactionFrom? = nil) {
+        personActed()
         let toggle = ReplyReactionKey(replyId: replyId, key: key)
         guard !isCancelled, !isClosed, !togglingReplyReactions.contains(toggle), let client,
               let reply = replies.first(where: { $0.id == replyId }) else { return }
@@ -645,15 +805,18 @@ final class PinThreadModel: ObservableObject {
         let target = ReactionEventTarget(replyBy: reply.author)
         let before = replyReactionStates[replyId]?[key] ?? PinReaction(key: key)
         let on = !before.reacted
-        replyReactionStates[replyId, default: [:]][key] = PinReaction(key: key, count: max(0, before.count + (on ? 1 : -1)),
-                                                                      reacted: on)
+        if on, before.count == 0,
+           (replyReactionStates[replyId]?.givenCount() ?? 0) >= Self.maxDifferentEmoji { return }
+        replyReactionStates[replyId, default: ReactionTally()][key] = PinReaction(key: key, count: max(0, before.count + (on ? 1 : -1)),
+                                                                                  reacted: on)
         togglingReplyReactions.insert(toggle)
-        let id = pin.id
+        let id = callId
         // Holds the model until the request ends (see `toggleUpvote`).
         replyReactionTasks[toggle] = Task {
-            let result = await client.setReplyReaction(feedbackId: id, replyId: replyId, reaction: key, on: on)
+            let result = await client.setReplyReaction(feedbackId: id, replyId: replyId, reaction: key, on: on,
+                                                       from: from?.rawValue)
             guard !Task.isCancelled else { return }
-            self.applyReplyReaction(result, toggle: toggle, on: on, before: before, target: target)
+            self.applyReplyReaction(result, toggle: toggle, on: on, before: before, target: target, from: from)
         }
     }
 
@@ -703,15 +866,29 @@ final class PinThreadModel: ObservableObject {
         CommentEvents.imageRemoved()
     }
 
+    /// The reply field's Send: the field shows from the first frame, but Send waits for the thread
+    /// (its answer would otherwise race the new reply).
+    var canSendReplyFromField: Bool { loadState == .loaded && canSendReply }
+
+    /// The field's Send and its keyboard's Send key: nothing until the thread is in.
+    func sendReplyFromField() {
+        // The keyboard's Send counts as a touch: after a quiet first failure the load tries again.
+        personActed()
+        guard canSendReplyFromField else { return }
+        sendReply()
+    }
+
     /// Sends the reply with its images (also the retry after a failure).
     func sendReply() {
+        personActed()
         guard canSendReply, let client else { return }
+        if waitsForLanding({ [weak self] in self?.sendReply() }) { return }
         // Trimmed, then cut to the request's limit in Unicode scalars, so it never fails for length.
         let text = Self.capped(replyText.trimmingCharacters(in: .whitespacesAndNewlines))
         let images = replyImages.map(\.data)
         replyState = .sending
         imagesRefused = false
-        let id = pin.id
+        let id = callId
         // Holds the model until the request ends (see `toggleUpvote`).
         replyTask = Task {
             let result = images.isEmpty
@@ -733,17 +910,29 @@ final class PinThreadModel: ObservableObject {
                 loaded.replies = Array(loaded.replies.suffix(PinThread.maxReplies))
             }
             loaded.images = Array(loaded.images.prefix(PinThread.maxImages))
-            thread = loaded
-            if !isTogglingUpvote {
+            // An upvote or reaction given while the thread loaded keeps its own answer's state (the
+            // thread's may predate it).
+            if !isTogglingUpvote && !upvoteChangedDuringLoad {
                 upvotes = max(0, loaded.upvotes)
                 upvoted = loaded.upvoted
+            } else {
+                loaded.upvotes = upvotes
+                loaded.upvoted = upvoted
             }
-            mergeReactions(loaded.reactions)
+            thread = loaded
+            // Without a list (an older server) the pin's reactions stay.
+            mergeReactions(loaded.reactions, complete: !loaded.reactions.isEmpty, keeping: reactionsChangedDuringLoad)
+            reactionsChangedDuringLoad = []
+            upvoteChangedDuringLoad = false
             mergeReplyReactions(loaded.replies)
+            loadFailures = 0
             loadState = .loaded
+            onLoadEnded?(true)
         case .failure:
+            loadFailures += 1
             loadState = .failed
             PinsViewLog.debug("thread load failed")
+            onLoadEnded?(false)
         }
     }
 
@@ -775,65 +964,74 @@ final class PinThreadModel: ObservableObject {
     }
 
     /// The server's reactions, except those still in flight (their optimistic state stays).
-    private func mergeReactions(_ answer: [PinReaction]) {
-        for reaction in answer where reaction.key != .thumbsUp && !togglingReactions.contains(reaction.key) {
+    /// `complete`: the answer lists every emoji given (the thread's, or an emoji call's), so one
+    /// it leaves out has none now; the older answer to an old key lists the five only, and the other
+    /// emoji stay as they were.
+    /// `keeping`: more keys whose state stays (changed while the thread loaded).
+    private func mergeReactions(_ answer: [PinReaction], complete: Bool, keeping: Set<PinReactionKey> = []) {
+        let kept = togglingReactions.union(keeping)
+        if complete {
+            let listed = Set(answer.map(\.key))
+            for key in reactionStates.keys where !listed.contains(key) && !kept.contains(key) {
+                reactionStates[key] = key.isLegacy ? PinReaction(key: key) : nil
+            }
+        }
+        for reaction in answer where !kept.contains(reaction.key) {
             reactionStates[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count),
                                                        reacted: reaction.reacted)
         }
     }
 
+    /// A reply's reactions from an answer (`reactions`, every emoji given), except those still in
+    /// flight on it (their optimistic state stays).
+    private func replyTally(_ replyId: String, _ reactions: [PinReaction]) -> ReactionTally {
+        var tally = ReactionTally(reactions)
+        for toggle in togglingReplyReactions where toggle.replyId == replyId {
+            tally[toggle.key] = replyReactionStates[replyId]?[toggle.key]
+        }
+        return tally
+    }
+
     /// The thread's replies' reactions: only those replies' (others are dropped), except the
     /// reactions still in flight (their optimistic state stays).
     private func mergeReplyReactions(_ loaded: [PinReply]) {
-        var states: [String: [PinReactionKey: PinReaction]] = [:]
+        var states: [String: ReactionTally] = [:]
         for reply in loaded {
-            var byKey: [PinReactionKey: PinReaction] = [:]
-            for reaction in reply.reactions {
-                byKey[reaction.key] = PinReaction(key: reaction.key, count: max(0, reaction.count), reacted: reaction.reacted)
-            }
-            for key in PinReactionKey.allCases where togglingReplyReactions.contains(ReplyReactionKey(replyId: reply.id, key: key)) {
-                byKey[key] = replyReactionStates[reply.id]?[key]
-            }
-            if !byKey.isEmpty { states[reply.id] = byKey }
+            let tally = replyTally(reply.id, reply.reactions)
+            if !tally.isEmpty { states[reply.id] = tally }
         }
         replyReactionStates = states
     }
 
     private func applyReplyReaction(_ result: Result<ReplyReactionState, APIFailure>, toggle: ReplyReactionKey,
-                                    on: Bool, before: PinReaction, target: ReactionEventTarget) {
+                                    on: Bool, before: PinReaction, target: ReactionEventTarget, from: ReactionFrom?) {
         guard !isCancelled else { return }
         replyReactionTasks[toggle] = nil
         togglingReplyReactions.remove(toggle)
         switch result {
         case .success(let state):
             // The reply's reactions now; those still in flight keep their optimistic state.
-            var byKey: [PinReactionKey: PinReaction] = [:]
-            for key in PinReactionKey.allCases {
-                if togglingReplyReactions.contains(ReplyReactionKey(replyId: toggle.replyId, key: key)) {
-                    byKey[key] = replyReactionStates[toggle.replyId]?[key]
-                } else if let reaction = state.reactions.first(where: { $0.key == key }) {
-                    byKey[key] = PinReaction(key: key, count: max(0, reaction.count), reacted: reaction.reacted)
-                }
-            }
+            let tally = replyTally(toggle.replyId, state.reactions)
             // A reply deleted meanwhile keeps nothing.
-            if replies.contains(where: { $0.id == toggle.replyId }) { replyReactionStates[toggle.replyId] = byKey }
-            CommentEvents.reaction(toggle.key, on: on, target: target)
+            if replies.contains(where: { $0.id == toggle.replyId }) { replyReactionStates[toggle.replyId] = tally }
+            CommentEvents.reaction(toggle.key, on: on, target: target, from: from)
         case .failure:
             if replies.contains(where: { $0.id == toggle.replyId }) {
-                replyReactionStates[toggle.replyId, default: [:]][toggle.key] = before
+                replyReactionStates[toggle.replyId, default: ReactionTally()][toggle.key] = before
             }
             PinsViewLog.debug("reply reaction failed")
         }
     }
 
     private func applyReaction(_ result: Result<ReactionState, APIFailure>, key: PinReactionKey, on: Bool,
-                               before: PinReaction) {
+                               before: PinReaction, from: ReactionFrom?) {
         guard !isCancelled else { return }
         reactionTasks[key] = nil
         togglingReactions.remove(key)
         switch result {
         case .success(let state):
-            mergeReactions(state.reactions)
+            // An emoji call's answer lists every emoji given; an old key's, the five only.
+            mergeReactions(state.reactions, complete: !key.isLegacy)
             if !isTogglingUpvote {
                 upvotes = max(0, state.upvotes)
                 upvoted = state.upvoted
@@ -842,7 +1040,7 @@ final class PinThreadModel: ObservableObject {
             thread?.upvoted = upvoted
             thread?.reactions = reactions
             onPinChanged?(.reactions(id: pin.id, reactions: reactions, upvotes: upvotes, upvoted: upvoted))
-            CommentEvents.reaction(key, on: on, target: .feedback)
+            CommentEvents.reaction(key, on: on, target: .feedback, from: from)
             onReactionToggled?(key, on)
         case .failure:
             reactionStates[key] = before
@@ -860,6 +1058,8 @@ final class PinThreadModel: ObservableObject {
         switch result {
         case .success(var reply):
             reply.images = Array(reply.images.prefix(PinThread.maxImages))
+            // The person's own reply is never New (New comes from the thread's answer alone).
+            reply.isNew = false
             imagesRefused = sentImages && reply.imagesRefused != nil
             replyImages = []
             if var loaded = thread {
@@ -891,7 +1091,9 @@ final class PinThreadModel: ObservableObject {
                 PintivAccessibility.announce(OwnFeedbackStrings.archivedAnnouncement)
                 onArchived?(pin)
             case .delete:
-                CommentEvents.deleted()
+                // A just-sent pin's Delete during Undo's seconds is Undo (`commentUndone`, counted by the host).
+                if sent?.deleteCountsAsDeleted ?? true { CommentEvents.deleted() }
+                if sent?.state != .deleted { sent?.markDeleted() }
                 PintivAccessibility.announce(OwnFeedbackStrings.deletedAnnouncement)
                 onDeleted?(pin)
             }
@@ -937,6 +1139,7 @@ final class PinThreadModel: ObservableObject {
             let editedAt = edited.editedAt ?? now()
             thread?.comment = edited.comment
             thread?.editedAt = editedAt
+            sent?.comment = edited.comment
             editState = .idle
             editText = ""
             CommentEvents.edited()
@@ -979,7 +1182,8 @@ enum PinsViewLog {
 /// feedback.
 struct PinThreadView: View {
     @ObservedObject var model: PinThreadModel
-    let theme: PintivTheme
+    /// Set again when a fresh config changes the Branding while the thread shows.
+    var theme: PintivTheme
     /// The popover's natural height changed.
     var onHeightChange: (CGFloat) -> Void = { _ in }
     /// The × button and the ⋯ menu's "Close". Nil: neither shows.
@@ -996,6 +1200,25 @@ struct PinThreadView: View {
 
     /// The message whose reaction picker is open, if any (one at a time).
     @State private var pickerFor: ReactionTarget?
+    /// The message whose long-press bar is open, if any.
+    @State private var quickFor: ReactionTarget?
+    /// The bar's size as laid out; zero until measured.
+    @State private var quickBarSize: CGSize = .zero
+    /// The message whose full emoji picker (the bar's +) is open, if any.
+    @State private var fullPickerFor: ReactionTarget?
+    /// The card's padding.
+    static let contentPadding: CGFloat = 14
+    /// Between the messages and the reply field (the messages' own spacing).
+    static let replyFieldGap: CGFloat = 10
+
+    /// The reply field shows (under the messages): while the thread loads, once it's in and after a
+    /// failed load (with what was typed kept), never while the feedback is being edited.
+    private var showsReplyField: Bool {
+        switch model.loadState {
+        case .loading, .loaded: return !model.isEditing
+        case .failed: return true
+        }
+    }
     /// The ⋯ menu card that is open, if any.
     @State private var openMenu: OwnMenu?
     /// The open card's size as laid out (it grows with the text size); zero until measured.
@@ -1017,24 +1240,50 @@ struct PinThreadView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            content
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(GeometryReader { geometry in
-                    Color.clear.preference(key: PinThreadHeightKey.self, value: geometry.size.height)
-                })
+        // The messages scroll; the reply field stays whole under them, with its padding, however
+        // short the card is.
+        VStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: false) {
+                content
+                    .padding(EdgeInsets(top: Self.contentPadding, leading: Self.contentPadding,
+                                        bottom: showsReplyField ? 0 : Self.contentPadding, trailing: Self.contentPadding))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(GeometryReader { geometry in
+                        Color.clear.preference(key: PinThreadHeightKey.self, value: CGSize(width: geometry.size.height, height: 0))
+                    })
+            }
+            if showsReplyField {
+                ThreadReplyDock(field: AnyView(PinReplyField(model: model, theme: theme, focus: $replyFocused)))
+            }
         }
         .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
             guard let onStep, let step = Self.swipeStep(value.translation) else { return }
             onStep(step)
         }, including: onStep == nil ? .subviews : .all)
-        .onPreferenceChange(PinThreadHeightKey.self) { height in onHeightChange(height) }
+        // One report of both parts (the messages' height as `width`, the reply field's as `height`),
+        // so the card is never told a part alone.
+        .onPreferenceChange(PinThreadHeightKey.self) { parts in onHeightChange(parts.width + parts.height) }
         .background(Color(theme.surface))
         .clipShape(RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous))
         .overlayPreferenceValue(OwnMenuAnchorKey.self) { anchors in ownMenuLayer(anchors) }
         .onPreferenceChange(OwnMenuSizeKey.self) { size in
             if size != menuSize { menuSize = size }
+        }
+        .overlayPreferenceValue(QuickReactionAnchorKey.self) { anchors in quickBarLayer(anchors) }
+        .onPreferenceChange(QuickReactionBarSizeKey.self) { size in
+            if size != quickBarSize { quickBarSize = size }
+        }
+        // The bar closes when its message can't take reactions any more (editing, a reload).
+        .onChange(of: model.canReactByLongPress) { can in
+            if !can { quickFor = nil }
+        }
+        .sheet(item: $fullPickerFor) { target in
+            EmojiPickerSheet(reacted: Set(model.reactions(on: target).filter(\.reacted).map(\.key)), theme: theme,
+                             onPick: { key, from in
+                                 fullPickerFor = nil
+                                 PintivFailSafe.run(.pins) { model.toggle(key, on: target, from: from) }
+                             },
+                             onClose: { fullPickerFor = nil })
         }
         // Another card (the feedback's or a reply's) is measured afresh. Opening or closing it
         // never puts the keyboard up.
@@ -1043,6 +1292,8 @@ struct PinThreadView: View {
             holdReplyFocus()
         }
         .onChange(of: replyFocused) { focused in
+            // The reply field taken: after a first failed load, it's tried again, quietly.
+            if focused { model.personActed() }
             guard focused, Self.takesReplyFocusBack(menuOpen: openMenu != nil, editing: model.isEditing,
                                                     heldUntil: replyFocusHeldUntil, now: Date()) else { return }
             replyFocused = false
@@ -1101,6 +1352,59 @@ struct PinThreadView: View {
         }
     }
 
+    /// The open long-press bar above its message, over a clear layer that closes it on a tap
+    /// anywhere else.
+    @ViewBuilder
+    private func quickBarLayer(_ anchors: [ReactionTarget: Anchor<CGRect>]) -> some View {
+        if let target = quickFor, let anchor = anchors[target] {
+            GeometryReader { proxy in
+                let origin = Self.quickBarOrigin(message: proxy[anchor], bar: quickBarSize, in: proxy.size)
+                ZStack(alignment: .topLeading) {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { quickFor = nil }
+                        .accessibilityHidden(true)
+                    QuickReactionBar(reactions: model.quickReactions(on: target), theme: theme, onPick: { key in
+                        quickFor = nil
+                        PintivFailSafe.run(.pins) { model.toggle(key, on: target, from: .longPress) }
+                    }, onMore: {
+                        quickFor = nil
+                        fullPickerFor = target
+                        PintivFailSafe.run(.pins) { model.fullPickerOpened(for: target) }
+                    })
+                    .fixedSize()
+                    .background(GeometryReader { bar in
+                        Color.clear.preference(key: QuickReactionBarSizeKey.self, value: bar.size)
+                    })
+                    .offset(x: origin.x, y: origin.y)
+                    .accessibilityAddTraits(.isModal)
+                    .accessibilityAction(.escape) { quickFor = nil }
+                }
+            }
+        }
+    }
+
+    /// Where the long-press bar's top-left goes: its bottom 8 points over `message`'s top (the
+    /// outline's edge), its left 1 point before the message's, kept 4 points inside the card;
+    /// under the message when there's no room above. `bar` zero (not measured yet): the
+    /// design's 240 × 42.
+    static func quickBarOrigin(message: CGRect, bar: CGSize, in card: CGSize) -> CGPoint {
+        let size = bar.width > 0 && bar.height > 0 ? bar : CGSize(width: 240, height: 42)
+        let above = message.minY - 8 - size.height
+        let y = above >= 4 ? above : min(message.maxY + 4, max(4, card.height - 4 - size.height))
+        let x = min(max(4, message.minX - 1), max(4, card.width - 4 - size.width))
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Opens `target`'s long-press bar (the smiley's picker closes).
+    private func openQuickReactions(_ target: ReactionTarget) {
+        guard model.canReactByLongPress else { return }
+        pickerFor = nil
+        openMenu = nil
+        quickFor = target
+        if UIAccessibility.isVoiceOverRunning { PintivAccessibility.announce(PinsStrings.quickReactions) }
+    }
+
     private func pick(_ item: OwnMenuCard.Item, in menu: OwnMenu) {
         switch (item, menu) {
         case (.edit, .feedback): model.startEdit()
@@ -1150,6 +1454,9 @@ struct PinThreadView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
             head
+            if let line = model.updateLine {
+                FixUpdateLine(text: line, inset: Self.contentPadding) { model.updateLineShown() }
+            }
             // The comment, with the upvote box at its right.
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1170,20 +1477,27 @@ struct PinThreadView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .alignmentGuide(.messageFirstLine) { $0[.top] }
                                 .modifier(PinStepActions(onStep: onStep))
+                                .modifier(QuickReactionPressable(target: .feedback, isEnabled: model.canReactByLongPress,
+                                                                 isPressed: quickFor == .feedback, theme: theme,
+                                                                 outset: EdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 6)) {
+                                    openQuickReactions(.feedback)
+                                })
                                 .accessibilityIdentifier("pintiv.thread.comment")
                                 .threadLayoutProbe("pintiv.thread.comment")
-                            if model.loadState == .loaded,
-                               ThreadReactions.placement(chips: model.shownReactions) == .lineEnd {
-                                addReactionButton(.feedback)
-                            }
+                            // The smiley's slot is there from the first frame, held empty while the
+                            // chips' row has it, so the text never re-wraps when the thread loads
+                            // or a reaction comes or goes.
+                            lineEndSlot(.feedback, chips: model.shownReactions)
                         }
                         if !model.commentImages.isEmpty {
                             PinImageRow(images: model.commentImages)
+                                .transition(.opacity)
                         }
-                        if model.loadState == .loaded {
-                            reactions(.feedback, chips: model.shownReactions, picker: model.reactions) { key in
-                                model.toggleReaction(key)
-                            }
+                        // The reactions the pin list gave, from the first frame (they work before
+                        // the thread is in: its answer keeps a reaction still in flight).
+                        reactions(.feedback, chips: model.shownReactions,
+                                  picker: model.pickerReactions(on: .feedback)) { key in
+                            model.toggleReaction(key)
                         }
                     }
                     if let failure = model.ownActionFailure {
@@ -1197,14 +1511,24 @@ struct PinThreadView: View {
                 }
             }
             switch model.loadState {
-            case .loading:
-                ProgressView()
-                    .progressViewStyle(CircularProgressViewStyle(tint: Color(theme.primary)))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .accessibilityLabel(PinsStrings.loading)
-                    .accessibilityIdentifier("pintiv.thread.loading")
-            case .failed:
+            case .loading where model.isEditing:
+                EmptyView()
+            case .failed where model.showsLoadFailure:
                 loadFailed
+                // The field stays (with what was typed in it); Send waits for Try again.
+            case .loading, .failed:
+                // The replies' place while they load (only when the pin has some), then the reply
+                // field, there from the first frame: nothing above it moves when the thread is in.
+                // Nothing shows there (no spinner, no "Loading", nor a first failure); VoiceOver reads it.
+                if model.replyCount > 0 {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .accessibilityElement()
+                        // "Loading" only while a load runs (not after a quiet first failure).
+                        .accessibilityLabel(model.loadState == .loading ? PinsStrings.loading : "")
+                        .accessibilityIdentifier("pintiv.thread.loading")
+                }
+                // The reply field (`replyField`, under the scrolling messages) is there from the first frame.
             case .loaded where model.isEditing:
                 // Editing: the reactions, the replies and the reply field hide.
                 EmptyView()
@@ -1223,17 +1547,35 @@ struct PinThreadView: View {
                                  closed: model.closedReplyIds.contains(reply.id),
                                  details: model.replyDetails(reply),
                                  chips: model.shownReactions(forReply: reply.id),
-                                 lineEnd: { addReactionButton(.reply(reply.id)) },
+                                 quickPress: QuickReactionPressable(target: .reply(reply.id),
+                                                                    isEnabled: model.canReactByLongPress,
+                                                                    isPressed: quickFor == .reply(reply.id), theme: theme) {
+                                     openQuickReactions(.reply(reply.id))
+                                 },
+                                 lineEnd: { lineEndSlot(.reply(reply.id), chips: model.shownReactions(forReply: reply.id)) },
                                  below: {
                                      reactions(.reply(reply.id), chips: model.shownReactions(forReply: reply.id),
-                                               picker: model.reactions(forReply: reply.id)) { key in
+                                               picker: model.pickerReactions(on: .reply(reply.id))) { key in
                                          model.toggleReplyReaction(replyId: reply.id, key: key)
                                      }
                                  })
                     }
                 }
-                PinReplyField(model: model, theme: theme, focus: $replyFocused)
             }
+        }
+        .animation(.easeOut(duration: 0.2), value: model.commentImages.isEmpty)
+    }
+
+    /// The end of a message's first line: the smiley while the message has no reactions; with
+    /// some (the smiley follows the chips), an empty slot of the smiley's size, so the text keeps
+    /// the same width either way.
+    @ViewBuilder
+    private func lineEndSlot(_ target: ReactionTarget, chips: [PinReaction]) -> some View {
+        if ThreadReactions.placement(chips: chips) == .lineEnd {
+            addReactionButton(target)
+        } else {
+            AddReactionButton.placeholder(theme: theme)
+                .alignmentGuide(.messageFirstLine) { $0[.top] }
         }
     }
 
@@ -1244,7 +1586,9 @@ struct PinThreadView: View {
                 .pinsFont(15, .semibold, .subheadline)
                 .accessibilityAddTraits(.isHeader)
                 .modifier(PinStepActions(onStep: onStep))
-            if let status = model.status {
+            if let fixed = model.fixedChipText {
+                FixedStatusChip(text: fixed)
+            } else if let status = model.status {
                 StatusChip(status: status, theme: theme)
             }
             Spacer(minLength: 0)
@@ -1312,16 +1656,15 @@ struct PinThreadView: View {
             }
         }
         if pickerFor == target {
-            HStack(spacing: 4) {
-                ForEach(picker, id: \.key) { reaction in
-                    ReactionButton(reaction: reaction, showsCount: false, theme: theme, identifierPrefix: prefix) {
-                        toggle(reaction.key)
-                        pickerFor = nil
-                    }
+            // The five, 🔥 and 👏, then any other emoji the message has: in rows that wrap.
+            PinsFlowRow(count: picker.count, spacing: 0) { index in
+                ReactionButton(reaction: picker[index], showsCount: false, theme: theme, identifierPrefix: prefix) {
+                    toggle(picker[index].key)
+                    pickerFor = nil
                 }
             }
             .padding(.horizontal, 4)
-            .background(Capsule().fill(Color(theme.surfaceContainer)))
+            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(theme.surfaceContainer)))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(prefix + ".reactionPicker")
         }
@@ -1347,9 +1690,28 @@ struct PinThreadView: View {
     }
 }
 
+/// The thread's natural height in two parts: the messages' (`width`) and the reply field's with
+/// its padding (`height`, 0 without it).
 private struct PinThreadHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        value = CGSize(width: max(value.width, next.width), height: max(value.height, next.height))
+    }
+}
+
+/// The reply field under the thread's scrolling messages, with its padding, reporting its height.
+private struct ThreadReplyDock: View {
+    let field: AnyView
+
+    var body: some View {
+        field
+            .padding(EdgeInsets(top: PinThreadView.replyFieldGap, leading: PinThreadView.contentPadding,
+                                bottom: PinThreadView.contentPadding, trailing: PinThreadView.contentPadding))
+            .background(GeometryReader { geometry in
+                Color.clear.preference(key: PinThreadHeightKey.self, value: CGSize(width: 0, height: geometry.size.height))
+            })
+    }
 }
 
 /// VoiceOver's "Next pin" and "Previous pin" on an element, when the owner can step.
@@ -1501,10 +1863,10 @@ enum ThreadReactions {
         case belowText
     }
 
-    /// The chips a message shows: the reactions given (count above 0). On the feedback thumbs
-    /// up is the upvote, in its box, never a chip.
-    static func chips(_ reactions: [PinReaction], onFeedback: Bool) -> [PinReaction] {
-        reactions.filter { $0.count > 0 && !(onFeedback && $0.key == .thumbsUp) }
+    /// The chips a message shows: the reactions given (count above 0), 👍 among them on the
+    /// feedback too (the upvote box shows the upvotes separately).
+    static func chips(_ reactions: [PinReaction]) -> [PinReaction] {
+        reactions.filter { $0.count > 0 }
     }
 
     static func placement(chips: [PinReaction]) -> Placement {
@@ -1512,7 +1874,35 @@ enum ThreadReactions {
     }
 }
 
-/// For the tests: the window frames of the thread's text, reactions and upvote box, by
+/// The comment's text before the thread is in (pure, for the tests): the pin list's preview is
+/// the comment's start, cut by the server at a fixed length wherever that falls. A preview that
+/// may have been cut ends at its last whole word, then "…", so no word ever shows cut short. One
+/// whose last space is far from its end (one long word or link, or a language written without
+/// spaces, even with a space early on) keeps all of it, then "…", rather than lose most of it.
+enum PinPreviewText {
+    static let ellipsis = "\u{2026}"
+    /// The most characters dropped to end at a whole word.
+    static let maxDropped = 24
+
+    static func shown(_ preview: String, mayBeCut: Bool) -> String {
+        guard mayBeCut, !preview.isEmpty else { return preview }
+        var text = Substring(preview)
+        // The last word may be cut: drop it, back to the space before it.
+        if let space = text.lastIndex(where: \.isWhitespace),
+           text.distance(from: space, to: text.endIndex) <= maxDropped + 1 {
+            let kept = text[..<space]
+            if kept.contains(where: { !$0.isWhitespace }) { text = kept }
+        }
+        // No space, comma or dash right before the "…".
+        while let last = text.last, last.isWhitespace || ",;:-\u{2013}\u{2014}".contains(last) {
+            text = text.dropLast()
+        }
+        if text.isEmpty { text = Substring(preview) }
+        return text.hasSuffix(ellipsis) ? String(text) : text + ellipsis
+    }
+}
+
+/// For the tests: the window frames of the thread's text, reactions, upvote box and reply field, by
 /// identifier, one per view shown (SwiftUI's accessibility tree isn't built in unit tests). Only
 /// with one in the environment: without (the SDK never sets one) nothing is measured.
 @MainActor
@@ -1584,17 +1974,68 @@ extension VerticalAlignment {
     static let messageFirstLine = VerticalAlignment(MessageFirstLine.self)
 }
 
+/// The upvote box's colors (pure, for the tests): the chevron and the count read at 4.5:1 or
+/// better on the box's fill, upvoted or not, light or dark, with any accent and on the popover's
+/// surface at either of the system's levels.
+/// - Not upvoted: the surface, with the gray chevron and the count in `onSurface`, each moved
+///   toward white or black only as far as 4.5:1 needs (a host theme's own colors included).
+/// - Upvoted, light: the accent's tint (`primaryContainer`) outlined in the accent, with the
+///   accent as text, made readable on the tint.
+/// - Upvoted, dark: the accent itself as the fill, with a white chevron and count; an accent too
+///   light for white is darkened, as little as needed, until white reads at 4.5:1. Its outline is
+///   the accent made readable on the dark surface, so even a near-black accent keeps its edge.
+enum UpvoteBoxColors {
+    typealias RGB = StatusChipContrast.RGB
+
+    struct Colors: Equatable {
+        let fill: UIColor
+        let chevron: UIColor
+        let count: UIColor
+        let border: UIColor
+    }
+
+    static func colors(theme: PintivTheme, upvoted: Bool, style: UIUserInterfaceStyle) -> Colors {
+        let dark = style == .dark
+        let traits = dark ? PintivBranding.darkTraits : PintivBranding.lightTraits
+        let elevated = dark ? PintivBranding.darkElevatedTraits : PintivBranding.lightElevatedTraits
+        let surfaces = [RGB(theme.surface, traits: traits), RGB(theme.surface, traits: elevated)]
+        func readable(_ color: UIColor, on backgrounds: [RGB]) -> UIColor {
+            StatusChipContrast.readable(RGB(color, traits: traits), on: backgrounds).uiColor
+        }
+        guard upvoted else {
+            // The fill stays the surface itself, so it matches the card at whichever level it shows.
+            return Colors(fill: theme.surface,
+                          chevron: readable(theme.onSurfaceVariant, on: surfaces),
+                          count: readable(theme.onSurface, on: surfaces),
+                          border: theme.outlineVariant)
+        }
+        let accent = RGB(theme.primary, traits: traits)
+        if dark {
+            // White on the accent; the accent darkened (toward black) only when white can't read on it.
+            let fill = StatusChipContrast.readable(accent, on: [.white])
+            return Colors(fill: fill.uiColor, chevron: .white, count: .white,
+                          border: StatusChipContrast.readable(accent, on: surfaces).uiColor)
+        }
+        let container = RGB(theme.primaryContainer, traits: traits)
+        let text = readable(theme.accentText, on: [container])
+        return Colors(fill: container.uiColor, chevron: text, count: text, border: accent.uiColor)
+    }
+}
+
 /// The upvote: an up chevron over the count in a 44 × 48 box at the right of the feedback.
-/// Yours is outlined in the brand color on its tint; otherwise gray. A tap while one is in
-/// flight shows it dimmed and does nothing (the model ignores it).
+/// Not upvoted it is gray on the surface; yours takes the accent (`UpvoteBoxColors`), readable
+/// in every state and theme. A tap while one is in flight shows it dimmed and does nothing (the
+/// model ignores it).
 private struct ThreadUpvoteBox: View {
     let count: Int
     let upvoted: Bool
     let isBusy: Bool
     let theme: PintivTheme
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let colors = UpvoteBoxColors.colors(theme: theme, upvoted: upvoted, style: colorScheme == .dark ? .dark : .light)
         Button(action: action) {
             VStack(spacing: 2) {
                 UpChevron()
@@ -1602,20 +2043,19 @@ private struct ThreadUpvoteBox: View {
                     .frame(width: 10, height: 5)
                     .padding(.horizontal, 1)
                     .padding(.vertical, 1)
-                    .foregroundColor(Color(upvoted ? theme.accentText : theme.onSurfaceVariant))
+                    .foregroundColor(Color(colors.chevron))
                 Text("\(max(0, count))")
                     .monospacedDigit()
                     .pinsFont(13, .semibold, .footnote)
-                    .foregroundColor(Color(upvoted ? theme.accentText : theme.onSurface))
+                    .foregroundColor(Color(colors.count))
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(minWidth: 44, minHeight: 48)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(upvoted ? theme.primaryContainer : theme.surface)))
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(colors.fill)))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(upvoted ? theme.primary : theme.outlineVariant), lineWidth: 1.5))
+                .strokeBorder(Color(colors.border), lineWidth: 1.5))
             .opacity(isBusy ? 0.8 : 1)
             .contentShape(Rectangle())
         }
@@ -1646,15 +2086,29 @@ private struct AddReactionButton: View {
     let identifier: String
     let action: () -> Void
 
+    /// The smiley's size, empty: holds its place at the end of a message's first line while the
+    /// smiley follows the chips (nothing to tap, see or read).
+    static func placeholder(theme: PintivTheme) -> some View {
+        pill(theme: theme)
+            .hidden()
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+
+    /// The pill alone, as laid out in the button.
+    fileprivate static func pill(theme: PintivTheme) -> some View {
+        Image(systemName: "face.smiling")
+            .pinsFont(12, .medium, .caption1)
+            .foregroundColor(Color(theme.onSurfaceVariant))
+            .frame(minWidth: 14, minHeight: 14)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(theme.surfaceContainer)))
+    }
+
     var body: some View {
         Button(action: action) {
-            Image(systemName: "face.smiling")
-                .pinsFont(12, .medium, .caption1)
-                .foregroundColor(Color(theme.onSurfaceVariant))
-                .frame(minWidth: 14, minHeight: 14)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(theme.surfaceContainer)))
+            Self.pill(theme: theme)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 12)
                 .contentShape(Rectangle())
@@ -1672,16 +2126,23 @@ private struct AddReactionButton: View {
 /// The status chip: the config's name on a light wash of its color. The name is drawn in that
 /// color; in dark mode it is moved toward white or black only as far as 4.5:1 contrast needs
 /// (`StatusChipContrast`).
-private struct StatusChip: View {
+struct StatusChip: View {
     let status: PinStatus
     let theme: PintivTheme
     @Environment(\.colorScheme) private var colorScheme
 
+    /// The chip's color (its wash is this at `StatusChipContrast.washAlpha`) and its text: the
+    /// config's status color, never the brand's accent.
+    static func colors(_ status: PinStatus, theme: PintivTheme,
+                       style: UIUserInterfaceStyle) -> (wash: UIColor, text: UIColor) {
+        let color = PinsColor.from(hex: status.color) ?? theme.onSurfaceVariant
+        return (color, StatusChipContrast.textColor(status: color, surface: theme.surface, style: style))
+    }
+
     var body: some View {
-        let uiColor = PinsColor.from(hex: status.color) ?? theme.onSurfaceVariant
-        let color = Color(uiColor)
-        let text = StatusChipContrast.textColor(status: uiColor, surface: theme.surface,
-                                                style: colorScheme == .dark ? .dark : .light)
+        let colors = Self.colors(status, theme: theme, style: colorScheme == .dark ? .dark : .light)
+        let color = Color(colors.wash)
+        let text = colors.text
         Text(status.name)
             .pinsFont(12, .medium, .caption1)
             .foregroundColor(Color(text))
@@ -1740,22 +2201,28 @@ private struct ReactionButton: View {
     }
 }
 
-/// A round avatar: a person for testers and the caller, the badge's first letter for the team,
-/// and the initial the server gives for someone the app identified (`byline.kind` `identified`).
+/// A round avatar: a person for testers, the caller's own pin's letter ("Y", as their pins show it),
+/// the badge's first letter for the team, and the initial the server gives for someone the app
+/// identified (`byline.kind` `identified`).
 struct PinAvatar: View {
     let author: PinAuthor
     var byline: PinByline? = nil
     let theme: PintivTheme
     /// The diameter at the default text size (it scales with the text).
     var diameter: CGFloat = 28
+    /// The card the avatar sits on (the theme's surface by default): an accent circle that can't be
+    /// told from it takes the neutral surface color (`AvatarCircle`).
+    var card: UIColor? = nil
     @ScaledMetric(relativeTo: .footnote) private var scale: CGFloat = 1
 
     private var side: CGFloat { diameter * scale }
 
     /// What the avatar shows.
     enum Face: Equatable {
-        /// The person icon: testers, the caller, and any byline from an older server.
+        /// The person icon: testers, and any byline from an older server.
         case person
+        /// The caller: their pins' letter on the accent, in the pins' edge color.
+        case you
         /// The team badge's first letter, on the accent.
         case team
         /// The server's initial, on the identified person's own color.
@@ -1764,6 +2231,7 @@ struct PinAvatar: View {
 
     static func face(author: PinAuthor, byline: PinByline?) -> Face {
         if let byline, byline.kind == .identified { return .initial(byline.initial) }
+        if author == .you { return .you }
         return author == .team ? .team : .person
     }
 
@@ -1779,13 +2247,13 @@ struct PinAvatar: View {
                     .minimumScaleFactor(0.5)
                     .foregroundColor(Color(theme.onIdentifiedAvatar))
                     .padding(2)
-            case .team:
-                Circle().fill(Color(theme.primary))
-                Text(String(PinsStrings.teamBadge.prefix(1)))
+            case .team, .you:
+                Circle().fill(Color(Self.circle(face, theme: theme, card: card)))
+                Text(face == .you ? PintivStrings.yourPinMark : String(PinsStrings.teamBadge.prefix(1)))
                     .pinsFont(13, .semibold, .footnote)
-                    .foregroundColor(Color(theme.onPrimary))
+                    .foregroundColor(Color(face == .you ? PinEdge.color(on: theme.primary) : theme.onPrimary))
             case .person:
-                Circle().fill(Color(theme.primaryContainer))
+                Circle().fill(Color(Self.circle(face, theme: theme, card: card)))
                 Image(systemName: "person.fill")
                     .pinsFont(13, .medium, .footnote)
                     .foregroundColor(Color(theme.onPrimaryContainer))
@@ -1793,6 +2261,18 @@ struct PinAvatar: View {
         }
         .frame(width: side, height: side)
         .accessibilityHidden(true)
+    }
+
+    /// The circle's fill for `face` on `card` (the theme's surface when nil): the identified
+    /// person's own color; the accent (you, the team) or its tint (a tester), each replaced by the
+    /// neutral surface color in an appearance where it can't be told from the card.
+    static func circle(_ face: Face, theme: PintivTheme, card: UIColor? = nil) -> UIColor {
+        let card = card ?? theme.surface
+        switch face {
+        case .initial: return theme.identifiedAvatar
+        case .team, .you: return AvatarCircle.fill(theme.primary, on: card, theme: theme)
+        case .person: return AvatarCircle.fill(theme.primaryContainer, on: card, theme: theme)
+        }
     }
 }
 
@@ -1839,8 +2319,11 @@ private struct ReplyRow<LineEnd: View, Below: View>: View {
     var closed = false
     /// "1 hour ago" after the author; nil: nothing.
     var details: String?
-    /// The reactions given: none puts the smiley (`lineEnd`) at the end of the first line.
+    /// The reactions given: none puts the smiley at the end of the first line (`lineEnd` is the
+    /// smiley then, its empty slot otherwise).
     let chips: [PinReaction]
+    /// The long press on the author and text that opens the quick reactions.
+    let quickPress: QuickReactionPressable
     @ViewBuilder let lineEnd: () -> LineEnd
     /// The chips and the smiley under the text, and the picker.
     @ViewBuilder let below: () -> Below
@@ -1869,6 +2352,10 @@ private struct ReplyRow<LineEnd: View, Below: View>: View {
                                     .pinsFont(12, .regular, .caption1)
                                     .foregroundColor(Color(theme.onSurfaceVariant))
                             }
+                            // Only the thread's answer marks a reply New (`isNew`).
+                            if reply.isNew {
+                                NewReplyBadge(theme: theme)
+                            }
                         }
                         Text(reply.text)
                             .pinsFont(15, .regular, .subheadline)
@@ -1883,11 +2370,12 @@ private struct ReplyRow<LineEnd: View, Below: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(isDeleting ? 0.5 : 1)
                     .accessibilityElement(children: .combine)
+                    .modifier(quickPress)
                     .modifier(ReplyDeleteAction(onDelete: isDeleting ? nil : onDelete))
                     .accessibilityIdentifier("pintiv.thread.reply")
-                    if ThreadReactions.placement(chips: chips) == .lineEnd {
-                        lineEnd()
-                    }
+                    // The smiley, or its empty slot while the chips' row has it: the text's width
+                    // never changes with the reactions.
+                    lineEnd()
                 }
                 below()
                 if failed {
@@ -2103,7 +2591,7 @@ private struct PinReplyField: View {
             HStack(spacing: 0) {
                 TextField(PinsStrings.reply, text: $model.replyText)
                     .focused(focus)
-                    .onSubmit(model.sendReply)
+                    .onSubmit(model.sendReplyFromField)
                     .pinsFont(14, .regular, .subheadline)
                     .foregroundColor(Color(theme.onSurface))
                     .pintivCaret(theme)
@@ -2112,6 +2600,7 @@ private struct PinReplyField: View {
                     .padding(.vertical, 10)
                     .accessibilityLabel(PinsStrings.reply)
                     .accessibilityIdentifier("pintiv.thread.replyField")
+                    .threadLayoutProbe("pintiv.thread.replyField")
                 if model.onPickImages != nil {
                     Button(action: model.pickImages) { PinIcon(systemName: "photo", theme: theme) }
                         .buttonStyle(PressableStyle())
@@ -2184,10 +2673,11 @@ private struct PinReplyField: View {
     }
 
     private var sendButton: some View {
-        Button(action: model.sendReply) {
+        Button(action: model.sendReplyFromField) {
             ZStack {
                 Circle()
                     .fill(Color(theme.primary))
+                    .modifier(AccentEdge(shape: Circle(), fill: theme.primary, surface: theme.surfaceContainer))
                     .frame(width: 28, height: 28)
                 if sending {
                     ProgressView()
@@ -2199,14 +2689,14 @@ private struct PinReplyField: View {
                         .foregroundColor(Color(theme.onPrimary))
                 }
             }
-            .opacity(model.canSendReply || sending ? 1 : 0.38)
+            .opacity(model.canSendReplyFromField || sending ? 1 : 0.38)
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
-        .disabled(!model.canSendReply)
+        .disabled(!model.canSendReplyFromField)
         .accessibilityLabel(sending ? PinsStrings.sendingReply : PinsStrings.sendReply)
-        .accessibilityHint(model.canSendReply || sending ? "" : PinsStrings.sendReplyDisabledHint)
+        .accessibilityHint(model.canSendReplyFromField || sending || model.loadState != .loaded ? "" : PinsStrings.sendReplyDisabledHint)
         .accessibilityIdentifier("pintiv.thread.send")
     }
 }

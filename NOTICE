@@ -12,3 +12,8 @@ ios/PintivSDK/VERSION; pintiv's release checks they're the same, file for file).
 
 Parts of src/selectors.ts and src/anchor.ts come from pintiv's web SDK (`@pintiv/web`), also
 licensed under the Apache License, Version 2.0.
+
+The iOS SDK's sources it carries include data from emojibase-data 18.0.0 (the emoji picker's emoji,
+their names, keywords and categories), licensed under the MIT License; its license text is in the
+header of that SDK's Sources/FeedbackUI/EmojiData.swift (here ios/PintivSDK/FeedbackUI/FeedbackUI+EmojiData.swift)
+and in the iOS SDK's NOTICE.

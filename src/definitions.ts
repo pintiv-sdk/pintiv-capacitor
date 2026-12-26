@@ -57,6 +57,14 @@ export interface LayoutAnchor {
   rect: Box;
   /** Whether any of it is inside the viewport. */
   visible: boolean;
+  /**
+   * The nearest scrolling ancestor's offset in CSS pixels (its `scrollTop`, or `scrollLeft` for one that scrolls
+   * across only), when the element is in one; left out otherwise. A pin dropped on the element records it, and
+   * is placed by it once the element is in no answer (Flutter's `scrollOffset`).
+   */
+  scrollOffset?: number;
+  /** That ancestor's axis: `vertical` or `horizontal`, with `scrollOffset`. */
+  scrollAxis?: 'vertical' | 'horizontal';
 }
 
 /** Protocol version 1: the shape of Flutter's `PintivLayoutAnswer`, in CSS pixels. */
@@ -93,6 +101,8 @@ export interface PintivPlugin {
   pointOut(options: { from: Box | null }): Promise<void>;
   setFloatingButtonEnabled(options: { enabled: boolean }): Promise<void>;
   setEnabled(options: { enabled: boolean }): Promise<void>;
+  /** iOS and Android `holdsPrompts`. */
+  setHoldsPrompts(options: { held: boolean }): Promise<void>;
   setTheme(options: { theme: NativeTheme }): Promise<void>;
   excludeScreens(options: { names: string[] }): Promise<void>;
   setScreen(options: { name: string | null }): Promise<void>;

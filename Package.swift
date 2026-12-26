@@ -5,11 +5,12 @@
 import Foundation
 import PackageDescription
 
-// pintiv's iOS SDK: the release with the wrappers' content hook, up to the next minor version.
+// pintiv's iOS SDK: 0.9.1, up to the next minor version (0.9.0 was the first release with `holdsPrompts`; the
+// wrappers' content hook came in 0.7.0).
 // PINTIV_IOS_SDK_PATH (a local checkout of the SDK's package) is for pintiv's own sample and checks only.
 let localSDK = Context.environment["PINTIV_IOS_SDK_PATH"].flatMap { $0.isEmpty ? nil : $0 }
 let sdkPackage: Package.Dependency = localSDK.map { .package(path: $0) }
-    ?? .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.6.0"))
+    ?? .package(url: "https://github.com/pintiv-sdk/pintiv-ios", .upToNextMinor(from: "0.9.1"))
 let sdkIdentity = localSDK.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() } ?? "pintiv-ios"
 
 // The plugin's own unit tests, in the monorepo only (the npm package ships ios/Sources alone).

@@ -10,8 +10,8 @@ enum PintivStrings {
     static let noScreenshot = "No screenshot"
     static let noScreenshotHint = "Continues without a screenshot."
     static let pill = "Tap anywhere to leave feedback"
-    /// The pill while the pin waits to drop again (the dock was swiped down).
-    static let redropPill = "Tap where it's wrong. Your text is kept."
+    /// The pill while the pin waits to drop again (after the sheet's ×, its grabber or a swipe down).
+    static let redropPill = "Your comment is kept. Tap where to pin it."
     static let canvasLabel = "Screenshot of this screen"
     static let canvasHintNoPin = "Double-tap to place a pin in the center. Pinch to zoom."
     static let canvasHintPinned = "Swipe up or down for actions that move the pin."
@@ -54,11 +54,6 @@ enum PintivStrings {
     static let pickScreenHintStep1 = "1. Navigate to the screen you want"
     static let pickScreenHintStep2 = "2. Then tap this icon to drop feedback"
     static let pickScreenHint = pickScreenHintStep1 + "\n" + pickScreenHintStep2
-    /// After a drag left pin mode to scroll.
-    static let pickScreenScrollHintStep1 = "1. Scroll or go to the screen you want"
-    static let pickScreenScrollHint = pickScreenScrollHintStep1 + "\n" + pickScreenHintStep2
-    /// Pin mode's VoiceOver action: the same switch as a drag.
-    static let scrollAppFirst = "Scroll the app first"
     static let pickScreenPin = "Send feedback on this screen"
     static let pickScreenPinHint = "Takes a screenshot of the screen on show."
     static let pickScreenClose = "Remove the pin"
@@ -97,7 +92,8 @@ enum PintivStrings {
 
     // Offline.
     static let savedOffline = "Saved on your device. We'll send it when you're back online."
-    /// Online, but the server couldn't take it now (`429`, `5xx`): saved, and it tries again.
+    /// Online, but the server couldn't take an answer to "Is this fixed for you?" now (`429`,
+    /// `5xx`): saved, and it tries again. Reports sent while online never show it.
     static let savedRetryLater = "Saved. Sends in a little while."
     /// "2 saved reports sent", "1 saved report sent".
     static func savedReportsSent(_ count: Int) -> String {
@@ -200,8 +196,9 @@ enum PintivStrings {
 
     /// "Pin at 42% across, 17% down."
     static func pinValue(_ position: CGPoint) -> String {
-        let x = Int((position.x * 100).rounded())
-        let y = Int((position.y * 100).rounded())
+        // A position not worked out yet (NaN) reads as 0, never a crash.
+        let x = PintivNumber.int(position.x * 100, rounding: .toNearestOrAwayFromZero)
+        let y = PintivNumber.int(position.y * 100, rounding: .toNearestOrAwayFromZero)
         return "\(x)% across, \(y)% down"
     }
 }

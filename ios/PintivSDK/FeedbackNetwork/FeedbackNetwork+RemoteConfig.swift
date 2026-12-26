@@ -69,6 +69,10 @@ package struct RemoteConfig: Sendable, Equatable {
     /// `stuckSignals`: whether the SDK counts and sends "Where people get
     /// stuck". False when absent or not a boolean: an answer without it turns counting off.
     package var stuckSignals: Bool = false
+    /// `fixAsk`: the person's "Is this fixed for you?", when one is due. Only
+    /// in an answer to a request that identified the person (the identity token, the session or
+    /// the install), and only for them: memory only, forgotten with `appUpdates`.
+    package var fixAsk: FixAsk?
 
     package static let defaultMaxUploadBytes = 5_242_880
     static let maxExcludedScreens = 500
@@ -144,6 +148,7 @@ package struct RemoteConfig: Sendable, Equatable {
         screenshotHiding = ScreenshotHidingValue.parse(object["screenshotHiding"])
         buildReview = BuildReviewConfig.parse(object["reviewBuild"])
         stuckSignals = PinsJSON.bool(object["stuckSignals"]) ?? false
+        fixAsk = FixAsk.parse(object["fixAsk"])
     }
 
     /// `appName` trimmed, when it is a string of 1 to `maxAppNameLength` characters with no
@@ -184,20 +189,29 @@ package enum ScreenshotHidingValue {
 }
 
 /// `GET /v1/sdk/config`'s `updates` (`SdkAppUpdates`): update emails go to the email of the
-/// person the app identified, with no pintiv sign-in. Held with the identity token the answer was
-/// for, so it is never shown to anyone else (`PintivNetwork.appUpdates`).
+/// person the app identified, with no pintiv sign-in. Held with a one-way match of the person the
+/// answer was for (never their token), so it is never shown to anyone else (`PintivNetwork.appUpdates`).
 package struct AppUpdates: Sendable, Equatable {
     /// Where update emails go: the identity token's own `email` claim, as the server read it.
     package var email: String
-    /// The identity token the request carried (set by `ConfigStore` when the answer comes in).
-    package var identityToken: String?
+    /// Who the request was for: a hash, in memory only, of its identity token's `sub` (or of the
+    /// token, without one), set by `ConfigStore` when the answer comes in. Never the token itself.
+    package var owner: Int?
 
     package static let minEmailScalars = 3
     package static let maxEmailScalars = 320
 
     package init(email: String, identityToken: String? = nil) {
         self.email = email
-        self.identityToken = identityToken
+        owner = identityToken.map(Self.owner(of:))
+    }
+
+    /// The one-way match of the person a token is for (the same `sub`: a refreshed token for them
+    /// matches).
+    package static func owner(of token: String) -> Int {
+        var hasher = Hasher()
+        hasher.combine(OutboxIdentity.subject(of: token) ?? token)
+        return hasher.finalize()
     }
 
     /// `{"via": "app", "email": …}`; nil for anything else (another `via`, an email that isn't
@@ -215,8 +229,8 @@ package struct AppUpdates: Sendable, Equatable {
     /// Whether it may be shown while the app's identity token is `current`: the answer was for
     /// the same person (the same `sub`; a refreshed token for them is the same person).
     package func belongs(to current: String?) -> Bool {
-        guard let current, let identityToken else { return false }
-        return !IdentityStore.personChanged(from: identityToken, to: current)
+        guard let current, let owner else { return false }
+        return Self.owner(of: current) == owner
     }
 }
 
@@ -232,17 +246,43 @@ package enum OpenDecision: Sendable, Equatable {
     case disabled
 }
 
-/// `GET /v1/sdk/config`, fetched on the first `open()` (never at launch) and kept in memory.
-/// Every open asks for it again (`refresh`), so a change made in the dashboard shows the next
-/// time feedback opens; so does the app coming back to the foreground with a copy older than
-/// `PintivNetwork.foregroundRefreshAge`. A failed fetch (a network error, a timeout, a `429` or
-/// any other status) keeps using the last copy; with no copy at all, feedback opens with the
-/// app's own settings. One fetch at a time: concurrent asks share it.
+/// Why the config is asked for: one of the moments a dashboard change must show at (`moment`),
+/// or anything else (`other`: the intro tour's fetch, the daily one for "Where people get stuck").
+package enum ConfigFetchKind: Sendable, Equatable {
+    /// The app's launch (with pintiv on screen), its return to the foreground, or an open (the
+    /// floating button, shake, `open()`): asked whatever the config's `cacheSeconds`, at most one
+    /// request every `ConfigStore.minFetchGap`.
+    case moment
+    /// Any other ask: at most one request every `ConfigStore.otherFetchGap`.
+    case other
+    /// The check for "Is this fixed for you?" when the copy kept was fetched for someone else:
+    /// within the hourly bound only.
+    case person
+
+    /// The shortest time between two requests for an ask of this kind.
+    package var gap: TimeInterval {
+        switch self {
+        case .moment: return ConfigStore.minFetchGap
+        case .other: return ConfigStore.otherFetchGap
+        case .person: return 0
+        }
+    }
+}
+
+/// `GET /v1/sdk/config`, kept in memory. Asked for at the moments a dashboard change must show
+/// (`ConfigFetchKind.moment`: the launch with pintiv on screen, the return to the foreground,
+/// every open), whatever the config's `cacheSeconds`; what it changes on screen is restyled at
+/// once (FeedbackUI's `LiveConfig`). A failed fetch (a network error, a timeout, a `429` or any
+/// other status) keeps using the last copy; with no copy at all, feedback opens with the app's
+/// own settings. One fetch at a time: concurrent asks share it.
 ///
-/// The requests are bounded (as the web SDK's): none within `minFetchGap` of the last (or the
-/// config's `cacheSeconds`, when that's shorter), at most `maxFetchesPerHour` in any hour, and
-/// each dropped after `requestTimeout`. An ask past the bounds uses the copy it has. With no copy
-/// for the scope yet, the SDK always asks (its open waits for it).
+/// Conditional: when the API sent an `ETag` with the copy in use, the next request carries it
+/// (`If-None-Match`), and a `304` keeps the copy (as if fetched again) without a body.
+///
+/// The requests are bounded: none within `minFetchGap` of the last for a moment
+/// (`otherFetchGap` for any other ask), at most `maxFetchesPerHour` in any hour, and each dropped
+/// after `requestTimeout`. An ask past the bounds uses the copy it has. With no copy for the
+/// scope yet, the SDK always asks (its open waits for it).
 ///
 /// Kept per scope (`APIBase.scope(projectKey:)`: the project key for production, the host and
 /// key for any other API), so a config fetched from one host is never used with another.
@@ -250,8 +290,10 @@ package final class ConfigStore: @unchecked Sendable {
     /// The longest a copy counts as fresh for `load` (which only the first open and the tour's
     /// fetch call: every other open asks again whatever its age).
     package static let maxAge: TimeInterval = 600
-    /// No request within this long of the last one (or `cacheSeconds`, when shorter).
+    /// No request within this long of the last one, for a moment (`ConfigFetchKind.moment`).
     package static let minFetchGap: TimeInterval = 5
+    /// No request within this long of the last one, for any other ask (`ConfigFetchKind.other`).
+    package static let otherFetchGap: TimeInterval = 30
     /// At most this many requests in any hour: half the API's per-install limit (120 an hour).
     package static let maxFetchesPerHour = 60
     /// A request that hasn't answered by then is dropped (and cancelled), so a stalled one can't
@@ -262,11 +304,34 @@ package final class ConfigStore: @unchecked Sendable {
         var config: RemoteConfig
         var fetchedAt: Date
         var scope: String
+        /// The answer's `ETag`, sent back as `If-None-Match` (nil: the API sent none, or the copy
+        /// was changed here since, so the next answer must be a whole one).
+        var etag: String?
+        /// Who the request was for (`person(_:)` of its identity token and session; nil: unknown).
+        var person: Int? = nil
     }
+
+    /// Who a request is for, in memory only: a hash of its identity token and session (the config's
+    /// "Is this fixed for you?" is that person's).
+    static func person(_ credentials: RequestCredentials) -> Int {
+        var hasher = Hasher()
+        hasher.combine(credentials.identityToken)
+        hasher.combine(credentials.sessionToken)
+        return hasher.finalize()
+    }
+
+    /// The longest `ETag` kept (a longer one is ignored: no conditional request).
+    package static let maxETagLength = 256
 
     private let lock = NSLock()
     private var entry: Entry?
     private var inFlight: (key: String, id: UUID, task: Task<RemoteConfig?, Never>)?
+    /// Whether a request for the person may start now (the network's `isEnabled` check).
+    private var mayFetchForPerson: @Sendable () -> Bool = { true }
+
+    package func setMayFetchForPerson(_ check: @escaping @Sendable () -> Bool) {
+        lock.pintivLocked { mayFetchForPerson = check }
+    }
     /// The fetch running when the person's updates were forgotten: its answer comes in without them.
     private var forgetsAppUpdatesOfRunning: UUID?
     /// When the requests went out, the last hour's (at most `maxFetchesPerHour`), oldest first.
@@ -276,12 +341,23 @@ package final class ConfigStore: @unchecked Sendable {
     private let timeoutWait: @Sendable (TimeInterval) async throws -> Void
 
     /// Called with each fetched config that replaced the copy, and its scope, off the main thread
-    /// (`PintivNetwork` keeps its Branding for the next launch).
+    /// (`PintivNetwork` keeps its Branding for the next launch). Never with an answer older than
+    /// one it was already called with (`deliveryLock`), so what is kept is always the newest.
     private let onFetched: (@Sendable (RemoteConfig, String) -> Void)?
+    /// Numbers each stored answer (guarded by `lock`).
+    private var storedCount = 0
+    /// Guards `deliveredCount`, `delivering` and `pendingDelivery`, so answers are delivered one at
+    /// a time, in order (never held while `onFetched` runs); never taken under `lock`.
+    private let deliveryLock = NSLock()
+    private var deliveredCount = 0
+    /// Whether a caller is running `onFetched` now.
+    private var delivering = false
+    /// The newest answer that came in while another was being delivered (older ones are skipped).
+    private var pendingDelivery: (config: RemoteConfig, scope: String)?
 
     package init(clock: PintivClock,
                  timeoutWait: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
-                     try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                     try await Task.sleep(nanoseconds: PintivNumber.nanoseconds(seconds))
                  },
                  onFetched: (@Sendable (RemoteConfig, String) -> Void)? = nil) {
         self.clock = clock
@@ -321,41 +397,77 @@ package final class ConfigStore: @unchecked Sendable {
     /// fetch: an open with a copy asks again through `refresh`.)
     ///
     /// `placement`: the named button the open came from, sent on the request this makes (not on
-    /// one it shares, nor when it makes none).
+    /// one it shares, nor when it makes none). `forPerson`: a fresh copy counts only when it was
+    /// fetched for the same identity token and session (the check for "Is this fixed for you?":
+    /// a copy fetched before a sign-in, or without the session, holds none of the person's asks).
     package func load(credentials: RequestCredentials, transport: HTTPTransporting,
-                      placement: ConfigPlacement? = nil) async -> RemoteConfig? {
+                      placement: ConfigPlacement? = nil, forPerson: Bool = false) async -> RemoteConfig? {
         let scope = credentials.scope
+        if forPerson { return await loadForPerson(credentials, transport: transport) }
         if let cached = cached(scope: scope), cached.isFresh { return cached.config }
-        guard let task = refresh(credentials: credentials, transport: transport, placement: placement) else {
+        guard let task = refresh(credentials: credentials, transport: transport, placement: placement,
+                                 kind: .other) else {
             return current(scope: scope)
         }
         let fetched = await task.value
         return fetched ?? current(scope: scope)
     }
 
+    /// `load(forPerson: true)`. The person's own copy is used as `load` uses any copy (fresh, or a
+    /// request within the background bounds): no request the plain path wouldn't make. A copy
+    /// fetched for someone else (or none) is never theirs: a request for them (one already running
+    /// is waited for first, then one of their own, within the hourly bound); nil rather than
+    /// another person's copy.
+    @_optimize(size)
+    /// `mayFetchForPerson` is asked right before each request it would start (after each wait):
+    /// false (the app turned pintiv off meanwhile) starts none.
+    private func loadForPerson(_ credentials: RequestCredentials, transport: HTTPTransporting) async -> RemoteConfig? {
+        let mayContinue = lock.pintivLocked { mayFetchForPerson }
+        let scope = credentials.scope
+        let me = Self.person(credentials)
+        let mine = { [self] in lock.pintivLocked { entry?.scope == scope && entry?.person == me } }
+        if mine() {
+            if let kept = cached(scope: scope), kept.isFresh { return kept.config }
+            guard mayContinue() else { return current(scope: scope) }
+            if let task = refresh(credentials: credentials, transport: transport, kind: .other) { _ = await task.value }
+            if mine() { return current(scope: scope) }
+        }
+        var fetched = false
+        for _ in 0..<2 {
+            if fetched, mine() { return current(scope: scope) }
+            guard mayContinue() else { break }
+            guard let task = refresh(credentials: credentials, transport: transport, kind: .person) else { break }
+            _ = await task.value
+            fetched = true
+        }
+        return mine() ? current(scope: scope) : nil
+    }
+
     /// Whether `refresh` would ask the API now for this scope: a request already running for it
     /// (which `refresh` shares, unless `joinRunning` is false), no copy yet, or a new one within
-    /// the bounds.
-    package func wouldRefresh(scope: String, joinRunning: Bool = true) -> Bool {
+    /// the bounds of `kind`.
+    package func wouldRefresh(scope: String, joinRunning: Bool = true, kind: ConfigFetchKind = .moment) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let inFlight, inFlight.key == scope { return joinRunning }
-        return mayStartLocked(scope: scope, now: clock.now())
+        return mayStartLocked(scope: scope, now: clock.now(), gap: kind.gap)
     }
 
     /// Asks the API for the scope's config again: the request already running for the scope, or
     /// a new one when the bounds allow it (always, with no copy for the scope yet). Nil when the
     /// bounds refuse (or a request is running and `joinRunning` is false): the copy in use stays.
-    /// The answer, when it's a config, replaces the copy. `placement`: the named button the open
-    /// came from (`X-Pintiv-Placement`), on a new request only: a shared one is sent already.
+    /// The answer, when it's a config, replaces the copy (a `304` keeps it). `placement`: the named
+    /// button the open came from (`X-Pintiv-Placement`), on a new request only: a shared one is
+    /// sent already. `kind`: why it's asked, for the gap since the last request.
     package func refresh(credentials: RequestCredentials, transport: HTTPTransporting,
-                         joinRunning: Bool = true, placement: ConfigPlacement? = nil) -> Task<RemoteConfig?, Never>? {
+                         joinRunning: Bool = true, placement: ConfigPlacement? = nil,
+                         kind: ConfigFetchKind = .moment) -> Task<RemoteConfig?, Never>? {
         lock.lock()
         defer { lock.unlock() }
         let key = credentials.scope
         if let inFlight, inFlight.key == key { return joinRunning ? inFlight.task : nil }
         let now = clock.now()
-        guard mayStartLocked(scope: key, now: now) else {
+        guard mayStartLocked(scope: key, now: now, gap: kind.gap) else {
             PintivNetLog.debug("config request skipped: within the bounds")
             return nil
         }
@@ -364,38 +476,91 @@ package final class ConfigStore: @unchecked Sendable {
             fetchTimes.removeFirst(fetchTimes.count - ConfigStore.maxFetchesPerHour)
         }
         let id = UUID()
-        let request = APIRequests.config(credentials, placement: placement)
+        // Conditional when the copy in use came with an `ETag` (and is this scope's).
+        let etag = entry?.scope == key ? entry?.etag : nil
+        let request = APIRequests.config(credentials, placement: placement, ifNoneMatch: etag)
         let timeoutWait = timeoutWait
         let task = Task.detached(priority: .userInitiated) { [weak self] () -> RemoteConfig? in
             let result = await ConfigStore.send(request, transport: transport, timeoutWait: timeoutWait)
             guard let self else { return nil }
-            var config: RemoteConfig?
-            if case .success(let response) = result, response.status == 200 {
-                config = RemoteConfig(json: response.body)
-                // The person's updates are theirs alone: tied to the token the request carried
-                // (none without one).
-                if let token = credentials.identityToken {
-                    config?.appUpdates?.identityToken = token
-                } else {
-                    config?.appUpdates = nil
+            var answer = Answer.failed
+            if case .success(let response) = result {
+                if response.status == 200, var config = RemoteConfig(json: response.body) {
+                    // The person's updates are theirs alone: tied to the token the request carried
+                    // (none without one).
+                    if let token = credentials.identityToken {
+                        config.appUpdates?.owner = AppUpdates.owner(of: token)
+                    } else {
+                        config.appUpdates = nil
+                    }
+                    answer = .config(config, etag: ConfigStore.validETag(response.headers["etag"]))
+                } else if response.status == 304, etag != nil {
+                    answer = .unchanged
                 }
             }
-            guard self.finish(key: key, id: id, config: config) else { return nil }
-            if let config { self.onFetched?(config, key) }
-            return config
+            // What was kept (without the person's updates and ask when they were forgotten
+            // meanwhile) is what the observers and the caller get.
+            guard let stored = self.finish(key: key, id: id, answer: answer, person: ConfigStore.person(credentials)) else {
+                return nil
+            }
+            if case .config = answer, let config = stored.config, let number = stored.number {
+                self.deliver(config, scope: key, number: number)
+            }
+            return stored.config
         }
         inFlight = (key, id, task)
         return task
     }
 
-    /// Whether a new request may start now (the lock held). Trims the request times first.
-    private func mayStartLocked(scope: String, now: Date) -> Bool {
+    /// Whether a new request may start now (the lock held), `gap` after the last at the soonest.
+    /// The config's `cacheSeconds` plays no part. Trims the request times first.
+    private func mayStartLocked(scope: String, now: Date, gap: TimeInterval) -> Bool {
         // The last hour's, and none from the future (a clock set back).
         fetchTimes.removeAll { now.timeIntervalSince($0) >= 3600 || $0 > now }
         guard let entry, entry.scope == scope else { return true }
-        let gap = min(ConfigStore.minFetchGap, TimeInterval(max(0, entry.config.cacheSeconds)))
         if let last = fetchTimes.last, now.timeIntervalSince(last) < gap { return false }
         return fetchTimes.count < ConfigStore.maxFetchesPerHour
+    }
+
+    /// What a request came back with.
+    private enum Answer {
+        case config(RemoteConfig, etag: String?)
+        /// `304 Not Modified` to a conditional request: the copy in use is still the API's.
+        case unchanged
+        case failed
+    }
+
+    /// An `ETag` worth sending back: printable ASCII, at most `maxETagLength` characters.
+    static func validETag(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, value.utf8.count <= maxETagLength,
+              value.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value < 0x7F }) else { return nil }
+        return value
+    }
+
+    /// Gives `onFetched` the answer stored as `number`, unless a newer one was given already.
+    /// `onFetched` runs with no lock held (it writes the app's defaults, whose change notifications
+    /// run the app's code): one caller at a time delivers, and gives it each newer answer that came
+    /// in meanwhile, in order, before it stops.
+    private func deliver(_ config: RemoteConfig, scope: String, number: Int) {
+        var next: (config: RemoteConfig, scope: String)? = deliveryLock.pintivLocked {
+            guard number > deliveredCount else { return nil }
+            deliveredCount = number
+            guard !delivering else {
+                pendingDelivery = (config, scope)
+                return nil
+            }
+            delivering = true
+            return (config, scope)
+        }
+        while let current = next {
+            onFetched?(current.config, current.scope)
+            next = deliveryLock.pintivLocked {
+                let pending = pendingDelivery
+                pendingDelivery = nil
+                if pending == nil { delivering = false }
+                return pending
+            }
+        }
     }
 
     /// The request, or `.network` once `requestTimeout` has passed (the request is cancelled then).
@@ -425,21 +590,42 @@ package final class ConfigStore: @unchecked Sendable {
         return result
     }
 
-    /// Stores the fetched config, unless the fetch was cleared meanwhile (a host switch): then
-    /// its answer is dropped and this returns false.
-    private func finish(key: String, id: UUID, config: RemoteConfig?) -> Bool {
+    /// Stores the answer, unless the fetch was cleared meanwhile (a host switch): then it is
+    /// dropped and this returns nil. Otherwise: the config the request gives its waiters (the new
+    /// one, the copy a `304` kept, or nil when it failed) and, for a new config, its number (for
+    /// `deliver`).
+    private func finish(key: String, id: UUID, answer: Answer, person: Int) -> (config: RemoteConfig?, number: Int?)? {
         lock.lock()
         defer { lock.unlock() }
-        guard inFlight?.id == id else { return false }
+        guard inFlight?.id == id else { return nil }
         inFlight = nil
-        var config = config
-        if forgetsAppUpdatesOfRunning == id {
-            config?.appUpdates = nil
-            forgetsAppUpdatesOfRunning = nil
+        let forgetsAppUpdates = forgetsAppUpdatesOfRunning == id
+        if forgetsAppUpdates { forgetsAppUpdatesOfRunning = nil }
+        switch answer {
+        case .config(var config, let etag):
+            if forgetsAppUpdates {
+                config.appUpdates = nil
+                config.fixAsk = nil
+            }
+            // A copy changed here (the person's updates forgotten) asks for a whole answer next.
+            // A copy stripped here is nobody's.
+            entry = Entry(config: config, fetchedAt: clock.now(), scope: key, etag: forgetsAppUpdates ? nil : etag,
+                          person: forgetsAppUpdates ? nil : person)
+            storedCount += 1
+            PintivNetLog.debug("config fetched")
+            return (config, storedCount)
+        case .unchanged:
+            guard var kept = entry, kept.scope == key else { return (nil, nil) }
+            kept.fetchedAt = clock.now()
+            // The same bytes as this person's answer (the `ETag` covers its per-person parts).
+            kept.person = person
+            entry = kept
+            PintivNetLog.debug("config unchanged")
+            return (kept.config, nil)
+        case .failed:
+            PintivNetLog.debug("config fetch failed")
+            return (nil, nil)
         }
-        if let config { entry = Entry(config: config, fetchedAt: clock.now(), scope: key) }
-        PintivNetLog.debug(config == nil ? "config fetch failed" : "config fetched")
-        return true
     }
 
     /// The server refused a submission with `403 feedback_disabled`: the off switch is on now,
@@ -452,22 +638,28 @@ package final class ConfigStore: @unchecked Sendable {
         if let entry, entry.scope != scope { return }
         var config = entry?.scope == scope ? entry?.config ?? RemoteConfig() : RemoteConfig()
         config.enabled = false
-        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope)
+        // Changed here: no `ETag`, so the next fetch gets a whole answer.
+        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope, etag: nil)
     }
 
     /// Keeps `config` as if it had just been fetched (for tests).
-    package func seedForTests(_ config: RemoteConfig, scope: String) {
+    package func seedForTests(_ config: RemoteConfig, scope: String, etag: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope)
+        entry = Entry(config: config, fetchedAt: clock.now(), scope: scope, etag: etag)
     }
 
-    /// Forgets the person's updates in the config kept (`Pintiv.reset()`, or the app identified
-    /// someone else), and in the answer of a fetch still running.
+    /// Forgets the person's updates and "Is this fixed for you?" in the config kept
+    /// (`Pintiv.reset()`, or the app identified someone else), and in the answer of a fetch still
+    /// running.
     package func forgetAppUpdates() {
         lock.lock()
         defer { lock.unlock() }
         entry?.config.appUpdates = nil
+        entry?.config.fixAsk = nil
+        // Changed here: the next fetch gets a whole answer (a `304` would keep the copy without them).
+        entry?.etag = nil
+        entry?.person = nil
         forgetsAppUpdatesOfRunning = inFlight?.id
     }
 

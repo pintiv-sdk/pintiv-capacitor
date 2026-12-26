@@ -220,6 +220,7 @@ function collectAnchors(doc: Document, vw: number, vh: number, route: string | n
   }
   const out: LayoutAnchor[] = [];
   const ids = new Set<string>();
+  const scrollers = new Map<Element, Scroll | null>();
   for (const [list, isVisible] of [
     [visible, true],
     [hidden, false],
@@ -229,15 +230,72 @@ function collectAnchors(doc: Document, vw: number, vh: number, route: string | n
       const id = buildAnchorPath(el, doc);
       if (id === null || ids.has(id)) continue;
       ids.add(id);
-      out.push({
+      const anchor: LayoutAnchor = {
         id,
         route,
         rect: { left: r2(rect.left), top: r2(rect.top), width: r2(rect.width), height: r2(rect.height) },
         visible: isVisible && !isCovered(doc, el, rect, vw, vh),
-      });
+      };
+      const scroll = scrollOf(el, doc, scrollers);
+      if (scroll) {
+        anchor.scrollOffset = scroll.offset;
+        anchor.scrollAxis = scroll.axis;
+      }
+      out.push(anchor);
     }
   }
   return out;
+}
+
+interface Scroll {
+  offset: number;
+  axis: 'vertical' | 'horizontal';
+}
+
+/** Ancestors looked at for an element's scroller (shadow roots and slots crossed). */
+const MAX_SCROLL_DEPTH = 64;
+
+/**
+ * The nearest ancestor of `el` that scrolls (overflow auto or scroll, with more content than room; the document's
+ * scrolling element when the page itself scrolls), crossing slots and shadow roots (Ionic's `ion-content` scrolls
+ * in its shadow root), and its offset: vertical first. `cache` keeps each ancestor's answer for one layout.
+ */
+function scrollOf(el: Element, doc: Document, cache: Map<Element, Scroll | null>): Scroll | null {
+  const root = doc.scrollingElement;
+  let node: Element | null = parentOf(el);
+  for (let i = 0; node && i < MAX_SCROLL_DEPTH; i++, node = parentOf(node)) {
+    const known = cache.get(node);
+    if (known !== undefined) {
+      if (known) return known;
+      continue;
+    }
+    const found = scrollerOf(node, node === root);
+    cache.set(node, found);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** The element's parent in the flattened tree: its slot, its parent, or its shadow root's host. */
+function parentOf(el: Element): Element | null {
+  const slot = (el as Element & { assignedSlot?: Element | null }).assignedSlot;
+  if (slot) return slot;
+  if (el.parentElement) return el.parentElement;
+  const parent = el.parentNode;
+  return parent instanceof ShadowRoot ? parent.host : null;
+}
+
+function scrollerOf(el: Element, isRoot: boolean): Scroll | null {
+  const view = el.ownerDocument.defaultView;
+  const style = view ? view.getComputedStyle(el) : null;
+  const scrolls = (value: string | undefined) => isRoot || value === 'auto' || value === 'scroll' || value === 'overlay';
+  if (el.scrollHeight > el.clientHeight + 1 && scrolls(style?.overflowY)) {
+    return { offset: r2(Math.max(0, el.scrollTop)), axis: 'vertical' };
+  }
+  if (el.scrollWidth > el.clientWidth + 1 && scrolls(style?.overflowX)) {
+    return { offset: r2(Math.max(0, el.scrollLeft)), axis: 'horizontal' };
+  }
+  return null;
 }
 
 /** The topmost element at (x, y), inside open shadow roots too; null when the page can't say. */

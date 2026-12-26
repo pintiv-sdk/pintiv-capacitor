@@ -1,0 +1,85 @@
+// The Android half of @pintiv/capacitor: a Capacitor Android library module (Kotlin) over pintiv's Android SDK,
+// com.pintiv:pintiv from Maven Central, at the version gradle.properties pins (an app's root `ext.pintivAndroidVersion`
+// wins when set: pintiv's own sample builds against its checkout's SDK so). `npx cap sync android` includes it in the
+// app as :pintiv-capacitor.
+buildscript {
+    // Kotlin 2.2 or later reads the pintiv AARs' metadata (Kotlin 2.2). An app's own `kotlin_version` is used only
+    // when it's 2.2.0 or later (an app on Kotlin 1.9 still builds, with 2.2.21 here); when the app's build already has
+    // the Kotlin plugin on its classpath, that one is used.
+    def pintivKotlinAtLeast22 = { String v ->
+        def parts = v.tokenize('.-').take(2).collect { it.isInteger() ? it.toInteger() : 0 }
+        parts.size() == 2 && (parts[0] > 2 || (parts[0] == 2 && parts[1] >= 2))
+    }
+    def pintivAppKotlin = rootProject.ext.has('kotlin_version') ? rootProject.ext.get('kotlin_version').toString() : null
+    ext.pintiv_kotlin_version = pintivAppKotlin != null && pintivKotlinAtLeast22(pintivAppKotlin) ? pintivAppKotlin : '2.2.21'
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.2'
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$pintiv_kotlin_version"
+    }
+}
+
+ext {
+    junitVersion = rootProject.ext.has('junitVersion') ? rootProject.ext.junitVersion : '4.13.2'
+}
+
+apply plugin: 'com.android.library'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+def pintivSafeExtGet = { String prop, fallback ->
+    rootProject.ext.has(prop) ? rootProject.ext.get(prop) : fallback
+}
+def pintivAndroidVersion = pintivSafeExtGet('pintivAndroidVersion', project.properties['PintivCapacitor_pintivVersion'])
+
+android {
+    namespace 'com.pintiv.capacitor'
+    // pintiv's Android SDK compiles against 36: never lower.
+    compileSdk Math.max(pintivSafeExtGet('compileSdkVersion', 36) as int, 36)
+    defaultConfig {
+        // pintiv's Android SDK starts at Android 7 (API 24); Capacitor 7's own minimum is 23.
+        minSdkVersion Math.max(pintivSafeExtGet('minSdkVersion', 24) as int, 24)
+        targetSdkVersion pintivSafeExtGet('targetSdkVersion', 35)
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    lintOptions {
+        abortOnError false
+    }
+    compileOptions {
+        // As Capacitor 7's own modules.
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    sourceSets {
+        main.java.srcDirs += 'src/main/kotlin'
+        test.java.srcDirs += 'src/test/kotlin'
+    }
+    testOptions {
+        unitTests.returnDefaultValues = false
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+dependencies {
+    implementation project(':capacitor-android')
+    implementation "com.pintiv:pintiv:$pintivAndroidVersion"
+    testImplementation "junit:junit:$junitVersion"
+    // Test only: org.json's real implementation (android.jar only has stubs on the JVM; the version sdk-android's tests use).
+    testImplementation "org.json:json:20250517"
+}
